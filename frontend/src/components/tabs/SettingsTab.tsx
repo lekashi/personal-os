@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Bell,
   CheckCircle2,
   Clock,
   Cloud,
@@ -105,6 +106,25 @@ export const SettingsTab: React.FC = () => {
   );
   const [testingMic, setTestingMic] = useState<boolean>(false);
   const [micTestLevel, setMicTestLevel] = useState<number>(0);
+  const [notifPermission, setNotifPermission] = useState<string>(() =>
+    typeof window !== "undefined" && "Notification" in window
+      ? Notification.permission
+      : "unsupported"
+  );
+
+  const handleRequestNotifications = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      showToast("err", "Browser-Benachrichtigungen werden hier nicht unterstützt.");
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    setNotifPermission(perm);
+    if (perm === "granted") {
+      showToast("ok", "Browser-Benachrichtigungen für Kalender-Erinnerungen aktiviert!");
+    } else {
+      showToast("err", "Benachrichtigungs-Berechtigung wurde nicht erteilt.");
+    }
+  };
 
   // Feedback / Busy States
   const [savingApi, setSavingApi] = useState<boolean>(false);
@@ -710,6 +730,41 @@ export const SettingsTab: React.FC = () => {
                 </button>
               </div>
             </div>
+          </div>
+
+          {/* Browser-Benachrichtigungen für Kalender-Erinnerungen */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+            <div className="flex items-center gap-2.5 text-xs">
+              <Bell className="h-4 w-4 text-indigo-500" />
+              <div>
+                <div className="font-semibold text-slate-800 dark:text-zinc-200">
+                  Browser-Benachrichtigungen (Kalender-Erinnerungen)
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                  Status:{" "}
+                  <strong>
+                    {notifPermission === "granted"
+                      ? "Erlaubt ✓"
+                      : notifPermission === "denied"
+                      ? "Blockiert"
+                      : "Noch nicht erteilt"}
+                  </strong>
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleRequestNotifications()}
+              className="flex items-center gap-1.5 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-500/20 dark:text-indigo-300"
+            >
+              <Bell className="h-3.5 w-3.5" />
+              <span>
+                {notifPermission === "granted"
+                  ? "Berechtigung aktiv"
+                  : "Benachrichtigungen erlauben"}
+              </span>
+            </button>
           </div>
         </section>
 

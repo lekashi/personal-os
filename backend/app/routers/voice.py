@@ -7,7 +7,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
 from sqlalchemy.orm import Session
@@ -15,13 +15,15 @@ from sqlalchemy.orm import Session
 from ..config import GEMINI_LIVE_MODELS, normalize_gemini_model
 from ..database import SessionLocal, get_db
 from ..models import CalendarEvent, Memory
-from ..schemas import VoiceTurnRequest, VoiceTurnResponse
+from ..schemas import ChatHistoryTurn, VoiceAudioTurnResponse, VoiceTurnRequest, VoiceTurnResponse
 from ..services.context_service import format_context_prompt_block
 from ..services.gemini_service import (
     GeminiServiceError,
     _build_contents,
     _extract_usage_tokens,
     _translate_sdk_error,
+    build_calendar_tools,
+    execute_calendar_tool,
     get_client_and_system_prompt,
     log_api_usage,
 )
@@ -198,20 +200,46 @@ def post_voice_conversation_turn(
         "- Deine Antwort wird direkt laut vorgelesen: Verwende KEINE Markdown-Symbole (*, **, #, ```), "
         "keine Aufzählungszeichen und keine rohen URLs. Formuliere stattdessen klare, gut hörbare Sätze.\n"
         "- Fasse dich angenehm kompakt (2–5 Sätze), außer der Nutzer bittet ausdrücklich um eine ausführliche Erklärung.\n"
-        "- Nutze dein Langzeitgedächtnis sowie Kalender- und Studieninfos selbstverständlich mit."
+        "- KALENDER-REGEL: Wenn der Nutzer einen Termin eintragen oder eine Erinnerung setzen möchte, "
+        "MUSST du `create_calendar_event` aufrufen (inkl. `reminder_minutes`) und darfst niemals einen Eintrag behaupten, "
+        "der nicht erfolgreich in SQLite gespeichert wurde."
     )
 
+    calendar_updated = False
     try:
         client, _ = get_client_and_system_prompt(db, include_memory=False)
         contents, prompt_chars = _build_contents(payload.history, user_msg)
+        cfg = types.GenerateContentConfig(
+            system_instruction=voice_system_prompt,
+            temperature=0.55,
+            tools=build_calendar_tools(),
+        )
         resp = client.models.generate_content(
             model=model,
             contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=voice_system_prompt,
-                temperature=0.55,
-            ),
+            config=cfg,
         )
+        fn_calls = getattr(resp, "function_calls", None) or []
+        if fn_calls:
+            model_parts: list[types.Part] = []
+            response_parts: list[types.Part] = []
+            for fc in fn_calls:
+                fn_name = getattr(fc, "name", "")
+                fn_args = dict(getattr(fc, "args", {}) or {})
+                model_parts.append(types.Part.from_function_call(name=fn_name, args=fn_args))
+                result_dict, modified = execute_calendar_tool(db, fn_name, fn_args)
+                if modified:
+                    calendar_updated = True
+                response_parts.append(
+                    types.Part.from_function_response(name=fn_name, response=result_dict)
+                )
+            contents.append(types.Content(role="model", parts=model_parts))
+            contents.append(types.Content(role="user", parts=response_parts))
+            resp = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=cfg,
+            )
     except GeminiServiceError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -230,7 +258,6 @@ def post_voice_conversation_turn(
     )
     cost_eur = log_api_usage(db, model, "cloud", in_tok, out_tok)
 
-    # Automatisches Langzeitgedächtnis auch für den Sprachchat
     schedule_memory_extraction(user_msg, reply_text, source="auto_voice")
 
     return VoiceTurnResponse(
@@ -239,6 +266,82 @@ def post_voice_conversation_turn(
         input_tokens=in_tok,
         output_tokens=out_tok,
         estimated_cost_eur=cost_eur,
+        calendar_updated=calendar_updated,
+    )
+
+
+@router.post("/audio-turn", response_model=VoiceAudioTurnResponse)
+async def post_voice_audio_turn(
+    audio_file: UploadFile = File(...),
+    history_json: str = Form(default="[]"),
+    model: str = Form(default=""),
+    db: Session = Depends(get_db),
+) -> VoiceAudioTurnResponse:
+    """
+    Audio-Fallback rein über die Gemini API (wenn Browser SpeechRecognition nicht verfügbar ist):
+    1. Transkribiert die MediaRecorder-Audioaufnahme direkt über Gemini (de-DE).
+    2. Beantwortet sie mit vollem Memory- & Kalender-Kontext inkl. Kalender-Function-Calling.
+    """
+    audio_bytes = await audio_file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=422, detail="Leere Audioaufnahme erhalten.")
+
+    raw = get_raw_settings_map(db)
+    eff_model = normalize_gemini_model(model or raw.get("default_gemini_model"))
+    mime_type = (audio_file.content_type or "audio/webm").split(";")[0].strip()
+
+    try:
+        client, _ = get_client_and_system_prompt(db, include_memory=False)
+        tr_resp = client.models.generate_content(
+            model=eff_model,
+            contents=[
+                types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                "Transkribiere diese deutsche Sprachnachricht exakt Wort für Wort auf Deutsch (de-DE). "
+                "Gib ausschließlich den gesprochenen Text zurück, ohne Kommentare.",
+            ],
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+    except GeminiServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"message": exc.message, "code": exc.code},
+        ) from exc
+    except Exception as exc:
+        err = _translate_sdk_error(exc)
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"message": err.message, "code": err.code},
+        ) from exc
+
+    transcript = (tr_resp.text or "").strip()
+    if not transcript:
+        raise HTTPException(status_code=422, detail="Konnte keine Sprache in der Aufnahme erkennen.")
+
+    try:
+        raw_hist = json.loads(history_json or "[]")
+        history_turns = [
+            ChatHistoryTurn(
+                role="user" if h.get("role") == "user" else "model",
+                content=str(h.get("content") or ""),
+            )
+            for h in raw_hist
+            if isinstance(h, dict) and h.get("content")
+        ]
+    except Exception:
+        history_turns = []
+
+    turn_res = post_voice_conversation_turn(
+        VoiceTurnRequest(message=transcript, history=history_turns, model=eff_model),
+        db=db,
+    )
+    return VoiceAudioTurnResponse(
+        transcript=transcript,
+        reply=turn_res.reply,
+        model=turn_res.model,
+        input_tokens=turn_res.input_tokens,
+        output_tokens=turn_res.output_tokens,
+        estimated_cost_eur=turn_res.estimated_cost_eur,
+        calendar_updated=turn_res.calendar_updated,
     )
 
 

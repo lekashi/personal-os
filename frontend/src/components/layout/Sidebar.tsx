@@ -13,6 +13,7 @@ import {
   Key,
   Layers,
   LayoutDashboard,
+  Lock,
   MessageSquare,
   Mic,
   Network,
@@ -159,7 +160,7 @@ export const Sidebar: React.FC = () => {
             {!sidebarCollapsed && (
               <>
                 {/* Speicher-Modus Schnellauswahl */}
-                <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-zinc-800/80">
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 p-1 dark:bg-zinc-800/80">
                   <button
                     type="button"
                     onClick={() => switchStorageMode("cloud")}
@@ -196,6 +197,18 @@ export const Sidebar: React.FC = () => {
                     <EyeOff className="h-3.5 w-3.5" />
                     <span>Privat</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => switchStorageMode("secret_local")}
+                    className={`flex items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-medium transition ${
+                      chatStorageMode === "secret_local"
+                        ? "bg-white text-rose-600 shadow-sm dark:bg-zinc-900 dark:text-rose-400"
+                        : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Geheim</span>
+                  </button>
                 </div>
 
                 {/* Konversationsliste passend zum aktiven Speicher-Modus */}
@@ -205,10 +218,20 @@ export const Sidebar: React.FC = () => {
                       ? "Cloud-Chats (SQLite)"
                       : chatStorageMode === "local"
                       ? "Lokale Browser-Chats"
+                      : chatStorageMode === "secret_local"
+                      ? "Lokal (Geheim · Zero-Cloud)"
                       : "Inkognito-Modus"}
                   </div>
 
-                  {chatStorageMode === "incognito" ? (
+                  {chatStorageMode === "secret_local" ? (
+                    <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-900 dark:text-rose-200">
+                      <p className="font-semibold">100 % Offline (PC-GPU)</p>
+                      <p className="mt-1 opacity-90">
+                        Direktverbindung zu lokalem Ollama (`localhost:11434`). Kein Cloud-Traffic,
+                        keine Speicherung, kein Memory.
+                      </p>
+                    </div>
+                  ) : chatStorageMode === "incognito" ? (
                     <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-300">
                       <p className="font-semibold">Nicht speichern aktiv</p>
                       <p className="mt-1 opacity-90">

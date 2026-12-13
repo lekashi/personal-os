@@ -76,6 +76,8 @@ class CalendarEvent(Base):
     recurrence_end: Mapped[str | None] = mapped_column(String(10), nullable=True)
     location: Mapped[str | None] = mapped_column(String(255), nullable=True)
     completed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    reminder_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+    notified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     external_sync_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(

@@ -199,6 +199,7 @@ class ChatCompletionResponse(BaseModel):
     output_tokens: int
     total_tokens: int
     estimated_cost_eur: float
+    calendar_updated: bool = False
 
 
 # ==============================================================================
@@ -215,6 +216,7 @@ class CalendarEventBase(BaseModel):
     recurrence_end: str | None = None
     location: str | None = None
     completed: bool = False
+    reminder_minutes: int | None = Field(default=None, ge=0, le=10080)
 
     @field_validator("date")
     @classmethod
@@ -255,6 +257,8 @@ class CalendarEventUpdateRequest(BaseModel):
     recurrence_end: str | None = None
     location: str | None = None
     completed: bool | None = None
+    reminder_minutes: int | None = Field(default=None, ge=0, le=10080)
+    notified: bool | None = None
     force: bool = False
 
 
@@ -271,6 +275,8 @@ class CalendarOccurrenceOut(BaseModel):
     recurrence_end: str | None = None
     location: str | None = None
     completed: bool = False
+    reminder_minutes: int | None = None
+    notified: bool = False
     is_recurring_instance: bool = False
 
 
@@ -564,6 +570,17 @@ class VoiceTurnResponse(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     estimated_cost_eur: float = 0.0
+    calendar_updated: bool = False
+
+
+class VoiceAudioTurnResponse(BaseModel):
+    transcript: str
+    reply: str
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_eur: float = 0.0
+    calendar_updated: bool = False
 
 
 # ==============================================================================

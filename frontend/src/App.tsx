@@ -2,6 +2,7 @@ import React from "react";
 import { AppProvider, useApp } from "./context/AppContext";
 import { BottomStatusBar } from "./components/layout/BottomStatusBar";
 import { BrightnessLayer } from "./components/layout/BrightnessLayer";
+import { ReminderWatcher } from "./components/layout/ReminderWatcher";
 import { Sidebar } from "./components/layout/Sidebar";
 import { TopBar } from "./components/layout/TopBar";
 import { CalendarTab } from "./components/tabs/CalendarTab";
@@ -50,6 +51,7 @@ const MasterShell: React.FC = () => {
 
         {/* 4. Untere permanente Status-Leiste */}
         <BottomStatusBar />
+        <ReminderWatcher />
       </div>
     </BrightnessLayer>
   );

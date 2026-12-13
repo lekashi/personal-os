@@ -30,6 +30,7 @@ import type {
   StudyCourse,
   StudyExam,
   SystemStatus,
+  VoiceAudioTurnResponse,
   VoiceTurnResponse,
 } from "../types";
 
@@ -110,6 +111,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export interface StreamCallbacks {
   onSession?: (chatId: string, chatTitle: string) => void;
   onDelta: (textDelta: string) => void;
+  onCalendarUpdated?: () => void;
   onDone: (meta: {
     chat_id?: string | null;
     chat_title?: string | null;
@@ -117,6 +119,7 @@ export interface StreamCallbacks {
     output_tokens: number;
     total_tokens: number;
     estimated_cost_eur: number;
+    calendar_updated?: boolean;
   }) => void;
 }
 
@@ -267,6 +270,8 @@ export const api = {
             callbacks.onSession(parsed.chat_id, parsed.chat_title);
           } else if (parsed.type === "delta") {
             callbacks.onDelta(parsed.text || "");
+          } else if (parsed.type === "calendar_updated") {
+            callbacks.onCalendarUpdated?.();
           } else if (parsed.type === "error") {
             throw new ApiError(
               parsed.message || "Fehler bei der Gemini-Anfrage.",
@@ -323,6 +328,15 @@ export const api = {
     requestJson<{ deleted: boolean }>(`/api/calendar/events/${encodeURIComponent(eventId)}`, {
       method: "DELETE",
     }),
+
+  getDueCalendarReminders: (): Promise<CalendarOccurrence[]> =>
+    requestJson<CalendarOccurrence[]>("/api/calendar/reminders/due"),
+
+  markCalendarEventNotified: (eventId: string): Promise<CalendarOccurrence> =>
+    requestJson<CalendarOccurrence>(
+      `/api/calendar/events/${encodeURIComponent(eventId)}/mark-notified`,
+      { method: "POST" }
+    ),
 
   // Backup
   getBackupStatus: (): Promise<BackupStatus> =>
@@ -619,7 +633,7 @@ export const api = {
       body: JSON.stringify({ raw_text: rawText }),
     }),
 
-  // Atlas Voice Hochdeutsch Turn
+  // Atlas Voice Hochdeutsch Turn + Gemini Audio-Fallback
   sendVoiceTurn: (
     params: {
       message: string;
@@ -637,6 +651,21 @@ export const api = {
       }),
       signal,
     }),
+
+  sendVoiceAudioTurn: (
+    audioBlob: Blob,
+    history: Array<{ role: "user" | "model"; content: string }> = [],
+    signal?: AbortSignal
+  ): Promise<VoiceAudioTurnResponse> => {
+    const fd = new FormData();
+    fd.append("audio_file", audioBlob, "voice_recording.webm");
+    fd.append("history_json", JSON.stringify(history));
+    return requestJson<VoiceAudioTurnResponse>("/api/voice/audio-turn", {
+      method: "POST",
+      body: fd,
+      signal,
+    });
+  },
 
   // Gedächtnis & Knowledge Graph
   listMemoryItems: (category?: string, query?: string): Promise<MemoryItem[]> => {

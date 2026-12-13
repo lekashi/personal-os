@@ -11,6 +11,7 @@ import { useApp } from "../../context/AppContext";
 import { ApiError, api } from "../../services/api";
 import {
   type BrowserSpeechRecognitionInstance,
+  checkMicrophoneSecureContext,
   getCachedMicDeviceId,
   getCachedVoiceAutoListen,
   getSpeechRecognitionCtor,
@@ -56,10 +57,14 @@ export const VoiceAgentPanel: React.FC<{
   compact?: boolean;
   onToolAction?: () => void;
 }> = ({ compact = false, onToolAction }) => {
-  const { settings, refreshStatus } = useApp();
+  const { settings, refreshStatus, bumpCalendarRefresh } = useApp();
   const assistantName = settings?.ai_name || "Atlas";
 
   const [status, setStatus] = useState<VoiceStatus>("ready");
+  const [useAudioFallback, setUseAudioFallback] = useState<boolean>(
+    () => !getSpeechRecognitionCtor()
+  );
+  const [isRecordingFallback, setIsRecordingFallback] = useState<boolean>(false);
   const [autoListen, setAutoListen] = useState<boolean>(() =>
     settings?.voice_auto_listen !== undefined
       ? settings.voice_auto_listen
@@ -72,6 +77,8 @@ export const VoiceAgentPanel: React.FC<{
   const [activeVoiceLabel, setActiveVoiceLabel] = useState<string>("Deutsch (de-DE)");
 
   const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
   const micStreamRef = useRef<MediaStream | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const loopActiveRef = useRef<boolean>(false);
@@ -113,6 +120,15 @@ export const VoiceAgentPanel: React.FC<{
       // ignore
     }
     recognitionRef.current = null;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    setIsRecordingFallback(false);
     micStreamRef.current?.getTracks().forEach((t) => t.stop());
     micStreamRef.current = null;
     setInterimText("");
@@ -174,14 +190,104 @@ export const VoiceAgentPanel: React.FC<{
     []
   );
 
+  const startAudioFallbackRecording = useCallback(async () => {
+    const sec = checkMicrophoneSecureContext();
+    if (!sec.ok) {
+      setErrorMsg(sec.message || "Mikrofon erfordert HTTPS (z. B. über Tailscale Serve).");
+      setStatus("ready");
+      return;
+    }
+
+    setErrorMsg("");
+    const preferredDeviceId =
+      settings?.preferred_mic_device_id || getCachedMicDeviceId();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : true,
+      });
+      micStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+        setIsRecordingFallback(false);
+
+        const blob = new Blob(audioChunksRef.current, {
+          type: recorder.mimeType || "audio/webm",
+        });
+        if (blob.size < 400) {
+          setStatus("ready");
+          return;
+        }
+
+        setStatus("thinking");
+        const priorHistory = turnsRef.current.slice(-10).map((t) => ({
+          role: t.role,
+          content: t.text,
+        }));
+        const ctrl = new AbortController();
+        abortRef.current = ctrl;
+        try {
+          const res = await api.sendVoiceAudioTurn(blob, priorHistory, ctrl.signal);
+          setTurns((prev) => [
+            ...prev.slice(-12),
+            { id: `vu_${Date.now()}`, role: "user", text: res.transcript },
+            { id: `vm_${Date.now() + 1}`, role: "model", text: res.reply },
+          ]);
+          if (res.calendar_updated) bumpCalendarRefresh();
+          void refreshStatus();
+          onToolAction?.();
+          speakGermanReply(res.reply, () => {
+            setStatus("ready");
+          });
+        } catch (err) {
+          if ((err as Error)?.name !== "AbortError") {
+            setErrorMsg(
+              err instanceof ApiError
+                ? err.message
+                : "Audio-Transkription über Gemini fehlgeschlagen."
+            );
+          }
+          setStatus("ready");
+        } finally {
+          abortRef.current = null;
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecordingFallback(true);
+      setStatus("listening");
+    } catch {
+      setErrorMsg("Mikrofon-Zugriff wurde verweigert. Bitte Berechtigung im Browser prüfen.");
+      setStatus("ready");
+    }
+  }, [bumpCalendarRefresh, onToolAction, refreshStatus, settings?.preferred_mic_device_id, speakGermanReply]);
+
+  const stopAudioFallbackAndSend = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mediaRecorderRef.current.stop();
+    }
+  };
+
   const startListeningOnce = useCallback(async () => {
-    const SpeechCtor = getSpeechRecognitionCtor();
-    if (!SpeechCtor) {
-      setErrorMsg(
-        "Spracherkennung wird in diesem Browser nicht unterstützt. Bitte nutze Chrome, Edge oder Samsung Internet."
-      );
+    const sec = checkMicrophoneSecureContext();
+    if (!sec.ok) {
+      setErrorMsg(sec.message || "Mikrofon erfordert HTTPS (z. B. über Tailscale Serve).");
       setStatus("ready");
       loopActiveRef.current = false;
+      return;
+    }
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (useAudioFallback || !SpeechCtor) {
+      setUseAudioFallback(true);
+      await startAudioFallbackRecording();
       return;
     }
 
@@ -308,6 +414,9 @@ export const VoiceAgentPanel: React.FC<{
           text: res.reply,
         };
         setTurns((prev) => [...prev.slice(-14), modelEntry]);
+        if (res.calendar_updated) {
+          bumpCalendarRefresh();
+        }
         void refreshStatus();
         onToolAction?.();
 
@@ -409,7 +518,26 @@ export const VoiceAgentPanel: React.FC<{
             <span>Auto-Zuhören</span>
           </label>
 
-          {isBusy ? (
+          <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+            <input
+              type="checkbox"
+              checked={useAudioFallback}
+              onChange={(e) => setUseAudioFallback(e.target.checked)}
+              className="h-3.5 w-3.5 rounded accent-indigo-600"
+            />
+            <span>Gemini-Audio</span>
+          </label>
+
+          {isRecordingFallback ? (
+            <button
+              type="button"
+              onClick={stopAudioFallbackAndSend}
+              className="flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500"
+            >
+              <Send className="h-3.5 w-3.5" />
+              <span>Aufnahme senden</span>
+            </button>
+          ) : isBusy ? (
             <button
               type="button"
               onClick={stopAll}

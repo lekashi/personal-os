@@ -8,10 +8,12 @@ import {
   HardDrive,
   Key,
   Loader2,
+  Lock,
   Mic,
   MicOff,
   Paperclip,
   Plus,
+  RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
@@ -26,6 +28,11 @@ import {
   getCachedMicEnabled,
   getSpeechRecognitionCtor,
 } from "../../services/microphone";
+import {
+  DEFAULT_OLLAMA_MODELS,
+  checkOllamaAvailable,
+  streamOllamaChat,
+} from "../../services/ollama";
 import type {
   ChatAttachmentPayload,
   ChatMessageItem,
@@ -101,6 +108,7 @@ export const ChatTab: React.FC = () => {
     refreshCloudChats,
     refreshLocalChats,
     refreshStatus,
+    bumpCalendarRefresh,
     incognitoResetCounter,
   } = useApp();
 
@@ -115,6 +123,15 @@ export const ChatTab: React.FC = () => {
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [errorBanner, setErrorBanner] = useState<{ message: string; code?: string } | null>(
     null
+  );
+
+  // 4. Modus: Lokal (Geheim) via direktem lokalem Ollama (Zero-Cloud)
+  const [ollamaStatus, setOllamaStatus] = useState<"idle" | "checking" | "available" | "locked">(
+    "idle"
+  );
+  const [ollamaModels, setOllamaModels] = useState<string[]>(DEFAULT_OLLAMA_MODELS);
+  const [selectedOllamaModel, setSelectedOllamaModel] = useState<string>(
+    DEFAULT_OLLAMA_MODELS[0]
   );
 
   // Voice-to-Text Diktierfunktion State
@@ -148,8 +165,28 @@ export const ChatTab: React.FC = () => {
     }
   }, [settings?.default_gemini_model, messages.length]);
 
+  const probeLocalOllama = async () => {
+    setOllamaStatus("checking");
+    const res = await checkOllamaAvailable(2000);
+    if (res.available) {
+      setOllamaModels(res.models);
+      setSelectedOllamaModel((prev) =>
+        res.models.includes(prev) ? prev : res.models[0] || DEFAULT_OLLAMA_MODELS[0]
+      );
+      setOllamaStatus("available");
+    } else {
+      setOllamaStatus("locked");
+    }
+  };
+
   useEffect(() => {
     setErrorBanner(null);
+
+    if (chatStorageMode === "secret_local") {
+      setMessages([]);
+      void probeLocalOllama();
+      return;
+    }
 
     if (chatStorageMode === "incognito") {
       setMessages([]);
@@ -434,6 +471,52 @@ export const ChatTab: React.FC = () => {
 
     let streamedText = "";
 
+    // ==================== ZERO-CLOUD MODUS: LOKAL (GEHEIM) VIA OLLAMA ====================
+    if (chatStorageMode === "secret_local") {
+      try {
+        const ollamaHistory = [
+          ...priorHistory.map((h) => ({
+            role: (h.role === "user" ? "user" : "assistant") as "user" | "assistant",
+            content: h.content,
+          })),
+          { role: "user" as const, content: promptText },
+        ];
+        await streamOllamaChat(
+          selectedOllamaModel,
+          ollamaHistory,
+          (delta) => {
+            streamedText += delta;
+            const snapshot = streamedText;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === tempModelId
+                  ? { ...m, content: snapshot, model: selectedOllamaModel }
+                  : m
+              )
+            );
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if ((err as Error)?.name !== "AbortError") {
+          setErrorBanner({
+            message:
+              err instanceof Error
+                ? err.message
+                : "Lokale Ollama-Instanz (localhost:11434) nicht erreichbar.",
+          });
+          if (!streamedText) {
+            setMessages((prev) => prev.filter((m) => m.id !== tempModelId));
+            setInput(promptText);
+          }
+        }
+      } finally {
+        setIsStreaming(false);
+        abortRef.current = null;
+      }
+      return;
+    }
+
     try {
       await api.streamChatMessage(
         {
@@ -450,6 +533,9 @@ export const ChatTab: React.FC = () => {
               skipNextCloudFetchRef.current = newChatId;
               setActiveCloudChatId(newChatId);
             }
+          },
+          onCalendarUpdated: () => {
+            bumpCalendarRefresh();
           },
           onDelta: (delta) => {
             streamedText += delta;
@@ -501,6 +587,9 @@ export const ChatTab: React.FC = () => {
               refreshLocalChats();
             }
 
+            if (meta.calendar_updated) {
+              bumpCalendarRefresh();
+            }
             if (chatStorageMode === "cloud") {
               void refreshCloudChats();
             }
@@ -543,22 +632,38 @@ export const ChatTab: React.FC = () => {
             htmlFor="gemini-model-select"
             className="hidden text-xs font-medium text-slate-500 sm:inline dark:text-zinc-400"
           >
-            Modell:
+            {chatStorageMode === "secret_local" ? "Ollama:" : "Modell:"}
           </label>
-          <select
-            id="gemini-model-select"
-            value={selectedModel}
-            onChange={(e) => setSelectedModel(e.target.value)}
-            disabled={isStreaming}
-            className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none transition focus:border-indigo-500 sm:text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-          >
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label} ({m.badge})
-              </option>
-            ))}
-          </select>
-          {activeModelInfo && (
+          {chatStorageMode === "secret_local" ? (
+            <select
+              id="gemini-model-select"
+              value={selectedOllamaModel}
+              onChange={(e) => setSelectedOllamaModel(e.target.value)}
+              disabled={isStreaming || ollamaStatus !== "available"}
+              className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-900 outline-none sm:text-sm dark:text-rose-200"
+            >
+              {ollamaModels.map((om) => (
+                <option key={om} value={om}>
+                  {om} (Lokal PC-GPU)
+                </option>
+              ))}
+            </select>
+          ) : (
+            <select
+              id="gemini-model-select"
+              value={selectedModel}
+              onChange={(e) => setSelectedModel(e.target.value)}
+              disabled={isStreaming}
+              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none transition focus:border-indigo-500 sm:text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+            >
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label} ({m.badge})
+                </option>
+              ))}
+            </select>
+          )}
+          {chatStorageMode !== "secret_local" && activeModelInfo && (
             <span className="hidden rounded-lg bg-indigo-500/10 px-2 py-1 text-[11px] font-medium text-indigo-600 xl:inline-block dark:text-indigo-400">
               In {activeModelInfo.input_eur_per_1m} € · Out {activeModelInfo.output_eur_per_1m} € / 1M
             </span>
@@ -605,9 +710,24 @@ export const ChatTab: React.FC = () => {
               <EyeOff className="h-3.5 w-3.5" />
               <span>Nicht speichern</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => handleModeSwitch("secret_local")}
+              title="100 % Offline über lokale PC-GPU (Ollama localhost:11434), keine Speicherung"
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                chatStorageMode === "secret_local"
+                  ? "bg-rose-600 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+              }`}
+            >
+              <Lock className="h-3.5 w-3.5" />
+              <span>Lokal (Geheim)</span>
+            </button>
           </div>
 
-          {chatStorageMode === "incognito" && messages.length > 0 && (
+          {(chatStorageMode === "incognito" || chatStorageMode === "secret_local") &&
+            messages.length > 0 && (
             <button
               type="button"
               onClick={handleClearIncognito}
@@ -675,7 +795,40 @@ export const ChatTab: React.FC = () => {
         </div>
       )}
 
-      {/* Nachrichten-Verlauf */}
+      {/* Nachrichten-Verlauf ODER Geräte-Sperre für Lokal (Geheim) */}
+      {chatStorageMode === "secret_local" && ollamaStatus !== "available" ? (
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="max-w-md rounded-2xl border border-rose-500/35 bg-white p-6 shadow-sm dark:bg-zinc-900">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-500">
+              {ollamaStatus === "checking" ? (
+                <Loader2 className="h-6 w-6 animate-spin" />
+              ) : (
+                <Lock className="h-6 w-6" />
+              )}
+            </div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+              {ollamaStatus === "checking"
+                ? "Prüfe lokale PC-KI (Ollama)…"
+                : "Lokal (Geheim) gesperrt"}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-zinc-400">
+              {ollamaStatus === "checking"
+                ? "Verbinde mit http://localhost:11434/api/tags (Timeout 2s)…"
+                : "Dieser Modus ist nur lokal auf deinem PC verfügbar (lokale KI nicht erreichbar)."}
+            </p>
+            {ollamaStatus === "locked" && (
+              <button
+                type="button"
+                onClick={() => void probeLocalOllama()}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Erneut prüfen</span>
+              </button>
+            )}
+          </div>
+        </div>
+      ) : (
       <div className="flex-1 overflow-y-auto px-4 py-5">
         <div className="mx-auto max-w-3xl space-y-4">
           {loadingHistory ? (
@@ -801,8 +954,10 @@ export const ChatTab: React.FC = () => {
           <div ref={messagesEndRef} />
         </div>
       </div>
+      )}
 
       {/* Eingabebereich unten: Vorschau-Chips + Links (+) Anhänge | Textfeld | Rechts Mikrofon & Senden */}
+      {!(chatStorageMode === "secret_local" && ollamaStatus !== "available") && (
       <div className="border-t border-slate-200 bg-white p-3 sm:px-4 dark:border-zinc-800 dark:bg-zinc-900/90">
         <div className="mx-auto max-w-3xl space-y-2">
           {/* Ausgewählte Datei-Anhänge als Chips über dem Eingabefeld */}
@@ -938,6 +1093,7 @@ export const ChatTab: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

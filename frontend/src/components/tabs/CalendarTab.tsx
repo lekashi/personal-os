@@ -96,6 +96,7 @@ export const CalendarTab: React.FC = () => {
     showExternalCalendar,
     setShowExternalCalendar,
     newEventModalTrigger,
+    calendarRefreshCounter,
     refreshStatus,
   } = useApp();
 
@@ -120,6 +121,7 @@ export const CalendarTab: React.FC = () => {
     recurrence_end: "",
     location: "",
     completed: false,
+    reminder_minutes: null,
   });
 
   const [liveConflicts, setLiveConflicts] = useState<CalendarConflictItem[]>([]);
@@ -156,7 +158,7 @@ export const CalendarTab: React.FC = () => {
 
   useEffect(() => {
     void loadEvents();
-  }, [loadEvents]);
+  }, [loadEvents, calendarRefreshCounter]);
 
   const openCreateModal = useCallback(
     (dateIso?: string, defaultStart = "10:00") => {
@@ -173,6 +175,7 @@ export const CalendarTab: React.FC = () => {
         recurrence_end: "",
         location: "",
         completed: false,
+        reminder_minutes: 15,
       });
       setLiveConflicts([]);
       setBlockingConflicts(null);
@@ -203,6 +206,7 @@ export const CalendarTab: React.FC = () => {
       recurrence_end: occ.recurrence_end || "",
       location: occ.location || "",
       completed: occ.completed,
+      reminder_minutes: occ.reminder_minutes ?? null,
     });
     setLiveConflicts([]);
     setBlockingConflicts(null);
@@ -942,18 +946,43 @@ export const CalendarTab: React.FC = () => {
                 )}
               </div>
 
-              {/* Ort & Notizen */}
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  Ort (optional)
-                </label>
-                <input
-                  type="text"
-                  value={form.location || ""}
-                  onChange={(e) => setForm({ ...form, location: e.target.value })}
-                  placeholder="z. B. Zuhause, Hörsaal B, Online…"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-                />
+              {/* Ort & Erinnerung */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                    Ort (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={form.location || ""}
+                    onChange={(e) => setForm({ ...form, location: e.target.value })}
+                    placeholder="z. B. Zuhause, Hörsaal B, Online…"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                    Erinnerung (Benachrichtigung)
+                  </label>
+                  <select
+                    value={form.reminder_minutes ?? ""}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        reminder_minutes: e.target.value === "" ? null : Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                  >
+                    <option value="">Keine Erinnerung</option>
+                    <option value="5">5 Minuten vorher</option>
+                    <option value="10">10 Minuten vorher</option>
+                    <option value="15">15 Minuten vorher</option>
+                    <option value="30">30 Minuten vorher</option>
+                    <option value="60">1 Stunde vorher</option>
+                  </select>
+                </div>
               </div>
 
               <div>

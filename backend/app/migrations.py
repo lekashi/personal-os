@@ -7,6 +7,8 @@ from sqlalchemy import Engine, text
 logger = logging.getLogger("personal_os.migrations")
 
 COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
+    ("calendar_events", "reminder_minutes", "INTEGER"),
+    ("calendar_events", "notified", "BOOLEAN NOT NULL DEFAULT 0"),
     ("study_courses", "script_extracted_text", "TEXT NOT NULL DEFAULT ''"),
     ("study_courses", "drive_file_id", "VARCHAR(128)"),
     ("lecture_sessions", "session_pdf_filename", "VARCHAR(255)"),

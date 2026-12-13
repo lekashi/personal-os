@@ -86,8 +86,28 @@ export function setCachedVoiceAutoListen(enabled: boolean): void {
   }
 }
 
+export function checkMicrophoneSecureContext(): { ok: boolean; message?: string } {
+  if (typeof window === "undefined") {
+    return { ok: false, message: "Mikrofon ist in dieser Umgebung nicht verfügbar." };
+  }
+  if (!window.isSecureContext) {
+    return {
+      ok: false,
+      message: "Mikrofon erfordert HTTPS (z. B. über Tailscale Serve).",
+    };
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return {
+      ok: false,
+      message:
+        "Mikrofon erfordert HTTPS (z. B. über Tailscale Serve) und einen modernen Browser.",
+    };
+  }
+  return { ok: true };
+}
+
 /**
- * Wählt gezielt die natürlichste deutsche Hochdeutsch-Stimme (de-DE) ohne englischen Akzent.
+ * Wählt gezielt eine saubere deutsche Hochdeutsch-Stimme (de-DE) aus dem Browser.
  */
 export function selectBestGermanVoice(): SpeechSynthesisVoice | null {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
@@ -102,18 +122,7 @@ export function selectBestGermanVoice(): SpeechSynthesisVoice | null {
 
   if (pool.length === 0) return null;
 
-  const preferredPatterns = [
-    /google\s*deutsch/i,
-    /natural/i,
-    /neural/i,
-    /katja/i,
-    /conrad/i,
-    /amala/i,
-    /stefan/i,
-    /anna/i,
-    /hedda/i,
-  ];
-
+  const preferredPatterns = [/google\s*deutsch/i, /natural/i, /neural/i, /deutsch/i];
   for (const rx of preferredPatterns) {
     const match = pool.find((v) => rx.test(v.name));
     if (match) return match;

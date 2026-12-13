@@ -13,10 +13,12 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..config import APP_TZ, DEFAULT_GEMINI_MODEL, estimate_cost_eur, normalize_gemini_model
-from ..models import ApiUsage
+from ..database import SessionLocal
+from ..models import ApiUsage, CalendarEvent
 from ..schemas import ApiUsageStatsOut, ChatAttachmentIn, ChatHistoryTurn, StorageMode
+from .calendar_service import list_occurrences_in_range
 from .memory_service import get_memory_context
-from .settings_service import get_raw_settings_map, resolve_gemini_api_key
+from .settings_service import get_raw_settings_map, resolve_gemini_api_key, touch_auto_sync
 
 
 class GeminiServiceError(Exception):
@@ -28,13 +30,164 @@ class GeminiServiceError(Exception):
 
 
 def build_default_system_instruction(ai_name: str) -> str:
-    now_local = datetime.now(APP_TZ).strftime("%d.%m.%Y %H:%M")
+    now_local = datetime.now(APP_TZ)
+    weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
+    wd = weekdays[now_local.weekday()]
     return (
         f"Du bist {ai_name}, der intelligente Assistent im persönlichen ‚Personal OS‘ des Nutzers. "
-        f"Aktuelle lokale Systemzeit: {now_local} Uhr. "
+        f"Aktuelle lokale Systemzeit: {wd}, {now_local.strftime('%Y-%m-%d')} ({now_local.strftime('%d.%m.%Y')}), "
+        f"{now_local.strftime('%H:%M')} Uhr. "
         "Antworte präzise, strukturiert, hilfreich und standardmäßig auf Deutsch (sofern nicht anders gewünscht). "
-        "Nutze übersichtliches Markdown für Code, Listen und Hervorhebungen."
+        "Nutze übersichtliches Markdown für Code, Listen und Hervorhebungen. "
+        "WICHTIGE KALENDER-REGEL: Du hast direkten Datenbank-Zugriff über die Tools `create_calendar_event` und `list_calendar_events`. "
+        "Wenn der Nutzer dich bittet, einen Termin oder eine Erinnerung einzutragen, MUSST du das Tool `create_calendar_event` "
+        "tatsächlich aufrufen (inkl. `reminder_minutes`, wenn eine Erinnerung gewünscht ist). "
+        "Behaupte NIEMALS, einen Termin eingetragen zu haben, wenn der Tool-Aufruf nicht wirklich erfolgreich (`ok: true`) war."
     )
+
+
+def build_calendar_tools() -> list[types.Tool]:
+    return [
+        types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name="create_calendar_event",
+                    description=(
+                        "Schreibt einen neuen Termin oder eine Erinnerung direkt in die SQLite-Kalender-Datenbank."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "title": types.Schema(type=types.Type.STRING, description="Titel des Termins"),
+                            "date": types.Schema(
+                                type=types.Type.STRING, description="Datum im Format YYYY-MM-DD"
+                            ),
+                            "start_time": types.Schema(
+                                type=types.Type.STRING, description="Startzeit im Format HH:MM (24h)"
+                            ),
+                            "end_time": types.Schema(
+                                type=types.Type.STRING,
+                                description="Endzeit im Format HH:MM (optional, Standard +60 Min.)",
+                            ),
+                            "description": types.Schema(
+                                type=types.Type.STRING, description="Optionale Beschreibung oder Notiz"
+                            ),
+                            "category": types.Schema(
+                                type=types.Type.STRING,
+                                description="'local' für interne Routinen/Erinnerungen, 'external' für allgemeine Termine",
+                            ),
+                            "reminder_minutes": types.Schema(
+                                type=types.Type.INTEGER,
+                                description="Optional: Erinnerung X Minuten vor Beginn (z. B. 15)",
+                            ),
+                        },
+                        required=["title", "date", "start_time"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="list_calendar_events",
+                    description="Liest bestehende Termine in einem Datumsbereich (YYYY-MM-DD) aus der SQLite-Datenbank.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "start_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                            "end_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
+                        },
+                        required=["start_date", "end_date"],
+                    ),
+                ),
+            ]
+        )
+    ]
+
+
+def _add_minutes_hm(start_hm: str, minutes: int = 60) -> str:
+    try:
+        h, m = [int(x) for x in start_hm.split(":")]
+        total = min(23 * 60 + 59, h * 60 + m + minutes)
+        return f"{total // 60:02d}:{total % 60:02d}"
+    except Exception:
+        return "23:59"
+
+
+def execute_calendar_tool(db: Session, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Führt Kalender-Function-Calls direkt auf SQLite aus. Liefert (result_dict, calendar_modified)."""
+    if name == "create_calendar_event":
+        title = str(args.get("title") or "").strip()
+        date_str = str(args.get("date") or "").strip()
+        start_time = str(args.get("start_time") or "").strip()
+        end_time = str(args.get("end_time") or "").strip()
+        if not title or not date_str or not start_time:
+            return {"ok": False, "error": "title, date und start_time sind erforderlich."}, False
+
+        if len(start_time) == 4 and start_time[1] == ":":
+            start_time = "0" + start_time
+        if not end_time or end_time <= start_time:
+            end_time = _add_minutes_hm(start_time, 60)
+        elif len(end_time) == 4 and end_time[1] == ":":
+            end_time = "0" + end_time
+
+        cat = "external" if str(args.get("category") or "").lower() == "external" else "local"
+        rem_raw = args.get("reminder_minutes")
+        reminder_min: int | None = None
+        if rem_raw is not None and str(rem_raw).strip() != "":
+            try:
+                reminder_min = max(0, int(rem_raw))
+            except ValueError:
+                reminder_min = None
+
+        ev = CalendarEvent(
+            title=title,
+            description=str(args.get("description") or "").strip(),
+            date=date_str,
+            start_time=start_time,
+            end_time=end_time,
+            category=cat,
+            recurrence="none",
+            reminder_minutes=reminder_min,
+            notified=False,
+        )
+        db.add(ev)
+        db.commit()
+        db.refresh(ev)
+        touch_auto_sync(db)
+        return (
+            {
+                "ok": True,
+                "event_id": ev.id,
+                "title": ev.title,
+                "date": ev.date,
+                "start_time": ev.start_time,
+                "end_time": ev.end_time,
+                "category": ev.category,
+                "reminder_minutes": ev.reminder_minutes,
+            },
+            True,
+        )
+
+    if name == "list_calendar_events":
+        start_d = str(args.get("start_date") or datetime.now(APP_TZ).date().isoformat())
+        end_d = str(args.get("end_date") or start_d)
+        occs = list_occurrences_in_range(db, start_d, end_d)
+        return (
+            {
+                "ok": True,
+                "events": [
+                    {
+                        "title": o.title,
+                        "date": o.date,
+                        "start_time": o.start_time,
+                        "end_time": o.end_time,
+                        "category": o.category,
+                        "reminder_minutes": o.reminder_minutes,
+                    }
+                    for o in occs[:30]
+                ],
+            },
+            False,
+        )
+
+    return {"ok": False, "error": f"Unbekanntes Tool: {name}"}, False
 
 
 def _translate_sdk_error(exc: Exception) -> GeminiServiceError:
@@ -202,20 +355,43 @@ def generate_chat_completion(
     storage_mode: StorageMode,
     custom_system_prompt: str | None = None,
     attachments: list[ChatAttachmentIn] | None = None,
-) -> tuple[str, int, int, float]:
+) -> tuple[str, int, int, float, bool]:
     model = normalize_gemini_model(model)
     client, sys_instruction = get_client_and_system_prompt(db, custom_system_prompt)
     contents, prompt_chars = _build_contents(history, user_message, attachments=attachments)
     config = types.GenerateContentConfig(
         system_instruction=sys_instruction,
         temperature=0.7,
+        tools=build_calendar_tools(),
     )
+    calendar_updated = False
     try:
         response = client.models.generate_content(
             model=model,
             contents=contents,
             config=config,
         )
+        fn_calls = getattr(response, "function_calls", None) or []
+        if fn_calls:
+            model_parts: list[types.Part] = []
+            response_parts: list[types.Part] = []
+            for fc in fn_calls:
+                fn_name = getattr(fc, "name", "")
+                fn_args = dict(getattr(fc, "args", {}) or {})
+                model_parts.append(types.Part.from_function_call(name=fn_name, args=fn_args))
+                result_dict, modified = execute_calendar_tool(db, fn_name, fn_args)
+                if modified:
+                    calendar_updated = True
+                response_parts.append(
+                    types.Part.from_function_response(name=fn_name, response=result_dict)
+                )
+            contents.append(types.Content(role="model", parts=model_parts))
+            contents.append(types.Content(role="user", parts=response_parts))
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
     except Exception as exc:
         raise _translate_sdk_error(exc) from exc
 
@@ -227,7 +403,7 @@ def generate_chat_completion(
         getattr(response, "usage_metadata", None), prompt_chars, reply_text
     )
     cost_eur = log_api_usage(db, model, storage_mode, in_tok, out_tok)
-    return reply_text, in_tok, out_tok, cost_eur
+    return reply_text, in_tok, out_tok, cost_eur, calendar_updated
 
 
 def stream_chat_completion(
@@ -238,15 +414,18 @@ def stream_chat_completion(
     user_message: str,
     attachments: list[ChatAttachmentIn] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Generator für Echtzeit-Streaming über google-genai."""
+    """Generator für Echtzeit-Streaming über google-genai inkl. echtem Kalender-Function-Calling."""
     model = normalize_gemini_model(model)
     contents, prompt_chars = _build_contents(history, user_message, attachments=attachments)
     config = types.GenerateContentConfig(
         system_instruction=sys_instruction,
         temperature=0.7,
+        tools=build_calendar_tools(),
     )
     collected_parts: list[str] = []
     last_usage: Any = None
+    pending_calls: list[Any] = []
+    calendar_updated = False
 
     try:
         stream = client.models.generate_content_stream(
@@ -257,10 +436,46 @@ def stream_chat_completion(
         for chunk in stream:
             if getattr(chunk, "usage_metadata", None) is not None:
                 last_usage = chunk.usage_metadata
+            fcalls = getattr(chunk, "function_calls", None)
+            if fcalls:
+                pending_calls.extend(fcalls)
             delta = getattr(chunk, "text", None)
             if delta:
                 collected_parts.append(delta)
                 yield {"type": "delta", "text": delta}
+
+        # Falls Gemini Kalender-Tools aufgerufen hat: Echt in SQLite ausführen & Bestätigung streamen
+        if pending_calls:
+            model_parts: list[types.Part] = []
+            response_parts: list[types.Part] = []
+            with SessionLocal() as tool_db:
+                for fc in pending_calls:
+                    fn_name = getattr(fc, "name", "")
+                    fn_args = dict(getattr(fc, "args", {}) or {})
+                    model_parts.append(types.Part.from_function_call(name=fn_name, args=fn_args))
+                    result_dict, modified = execute_calendar_tool(tool_db, fn_name, fn_args)
+                    if modified:
+                        calendar_updated = True
+                        yield {"type": "calendar_updated", "event": result_dict}
+                    response_parts.append(
+                        types.Part.from_function_response(name=fn_name, response=result_dict)
+                    )
+
+            contents.append(types.Content(role="model", parts=model_parts))
+            contents.append(types.Content(role="user", parts=response_parts))
+
+            followup_stream = client.models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+            for chunk in followup_stream:
+                if getattr(chunk, "usage_metadata", None) is not None:
+                    last_usage = chunk.usage_metadata
+                delta = getattr(chunk, "text", None)
+                if delta:
+                    collected_parts.append(delta)
+                    yield {"type": "delta", "text": delta}
     except Exception as exc:
         err = _translate_sdk_error(exc)
         yield {
@@ -282,6 +497,7 @@ def stream_chat_completion(
         "full_text": full_text,
         "input_tokens": in_tok,
         "output_tokens": out_tok,
+        "calendar_updated": calendar_updated,
     }
 
 

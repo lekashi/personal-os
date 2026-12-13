@@ -116,6 +116,8 @@ def _to_occurrence(ev: CalendarEvent, occ_date: date) -> CalendarOccurrenceOut:
         recurrence_end=ev.recurrence_end,
         location=ev.location,
         completed=bool(ev.completed),
+        reminder_minutes=ev.reminder_minutes,
+        notified=bool(ev.notified),
         is_recurring_instance=(ev.recurrence != "none" and occ_iso != ev.date),
     )
 
@@ -197,3 +199,30 @@ def get_upcoming_today(db: Session) -> tuple[CalendarOccurrenceOut | None, bool]
             return occ, False
 
     return None, False
+
+
+def get_due_reminders(db: Session) -> list[CalendarOccurrenceOut]:
+    """
+    Liefert alle heutigen Termine, die eine Erinnerung (reminder_minutes) haben,
+    noch nicht benachrichtigt wurden (notified=False) und deren Erinnerungszeitpunkt erreicht ist.
+    """
+    now_local = datetime.now(APP_TZ)
+    today_str = now_local.date().isoformat()
+    today_events = list_occurrences_in_range(db, today_str, today_str)
+    due: list[CalendarOccurrenceOut] = []
+
+    for occ in today_events:
+        if occ.completed or occ.notified or occ.reminder_minutes is None:
+            continue
+        try:
+            sh, sm = [int(x) for x in occ.start_time.split(":")]
+            eh, em = [int(x) for x in occ.end_time.split(":")]
+            start_dt = now_local.replace(hour=sh, minute=sm, second=0, microsecond=0)
+            end_dt = now_local.replace(hour=eh, minute=em, second=0, microsecond=0)
+            trigger_dt = start_dt - timedelta(minutes=max(0, occ.reminder_minutes))
+            if trigger_dt <= now_local <= end_dt:
+                due.append(occ)
+        except Exception:
+            continue
+
+    return due

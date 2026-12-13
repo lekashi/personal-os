@@ -17,6 +17,7 @@ from ..schemas import (
 )
 from ..services.calendar_service import (
     find_conflicts,
+    get_due_reminders,
     get_upcoming_today,
     list_occurrences_in_range,
 )
@@ -50,6 +51,8 @@ def _event_to_base_occurrence(ev: CalendarEvent) -> CalendarOccurrenceOut:
         recurrence_end=ev.recurrence_end,
         location=ev.location,
         completed=bool(ev.completed),
+        reminder_minutes=ev.reminder_minutes,
+        notified=bool(ev.notified),
         is_recurring_instance=False,
     )
 
@@ -129,6 +132,8 @@ def create_calendar_event(
         recurrence_end=payload.recurrence_end or None,
         location=(payload.location or "").strip() or None,
         completed=payload.completed,
+        reminder_minutes=payload.reminder_minutes,
+        notified=False,
     )
     db.add(ev)
     db.commit()
@@ -190,6 +195,11 @@ def update_calendar_event(
         ev.location = payload.location.strip() or None
     if payload.completed is not None:
         ev.completed = payload.completed
+    if payload.reminder_minutes is not None:
+        ev.reminder_minutes = payload.reminder_minutes
+        ev.notified = False
+    if payload.notified is not None:
+        ev.notified = payload.notified
 
     ev.updated_at = datetime.now(timezone.utc)
     db.commit()
@@ -211,6 +221,26 @@ def toggle_event_completed(
     db.commit()
     db.refresh(ev)
     touch_auto_sync(db)
+    return _event_to_base_occurrence(ev)
+
+
+@router.get("/reminders/due", response_model=list[CalendarOccurrenceOut])
+def read_due_reminders(db: Session = Depends(get_db)) -> list[CalendarOccurrenceOut]:
+    return get_due_reminders(db)
+
+
+@router.post("/events/{event_id}/mark-notified", response_model=CalendarOccurrenceOut)
+def mark_event_notified(
+    event_id: str,
+    db: Session = Depends(get_db),
+) -> CalendarOccurrenceOut:
+    ev = db.query(CalendarEvent).filter(CalendarEvent.id == event_id).first()
+    if ev is None:
+        raise HTTPException(status_code=404, detail="Termin nicht gefunden.")
+    ev.notified = True
+    ev.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(ev)
     return _event_to_base_occurrence(ev)
 
 

@@ -167,7 +167,7 @@ def send_chat_message(
         ]
 
     try:
-        reply, in_tok, out_tok, cost_eur = generate_chat_completion(
+        reply, in_tok, out_tok, cost_eur, calendar_updated = generate_chat_completion(
             db=db,
             model=payload.model,
             history=history_turns,
@@ -235,6 +235,7 @@ def send_chat_message(
         output_tokens=out_tok,
         total_tokens=in_tok + out_tok,
         estimated_cost_eur=cost_eur,
+        calendar_updated=calendar_updated,
     )
 
 
@@ -313,6 +314,8 @@ def stream_chat_message(
         ):
             if item["type"] == "delta":
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            elif item["type"] == "calendar_updated":
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             elif item["type"] == "error":
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
                 return
@@ -380,6 +383,7 @@ def stream_chat_message(
                     "output_tokens": out_tok,
                     "total_tokens": in_tok + out_tok,
                     "estimated_cost_eur": cost_eur,
+                    "calendar_updated": bool(item.get("calendar_updated", False)),
                 }
                 yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
 

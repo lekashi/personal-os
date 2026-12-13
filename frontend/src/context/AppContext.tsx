@@ -74,6 +74,8 @@ interface AppContextValue {
   setShowExternalCalendar: (show: boolean) => void;
   newEventModalTrigger: number;
   requestNewCalendarEvent: () => void;
+  calendarRefreshCounter: number;
+  bumpCalendarRefresh: () => void;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
@@ -139,6 +141,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [showLocalCalendar, setShowLocalCalendar] = useState<boolean>(true);
   const [showExternalCalendar, setShowExternalCalendar] = useState<boolean>(true);
   const [newEventModalTrigger, setNewEventModalTrigger] = useState<number>(0);
+  const [calendarRefreshCounter, setCalendarRefreshCounter] = useState<number>(0);
 
   // Dark/Light Klasse auf <html> anwenden
   useEffect(() => {
@@ -281,6 +284,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNewEventModalTrigger((c) => c + 1);
   }, []);
 
+  const bumpCalendarRefresh = useCallback(() => {
+    setCalendarRefreshCounter((c) => c + 1);
+    void refreshStatus();
+  }, [refreshStatus]);
+
   // Initialer Boot + 15-Sekunden-Status-Polling für Top Bar & Bottom Bar
   useEffect(() => {
     void refreshStatus();
@@ -336,6 +344,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setShowExternalCalendar,
       newEventModalTrigger,
       requestNewCalendarEvent,
+      calendarRefreshCounter,
+      bumpCalendarRefresh,
     }),
     [
       activeTab,
@@ -370,6 +380,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       showExternalCalendar,
       newEventModalTrigger,
       requestNewCalendarEvent,
+      calendarRefreshCounter,
+      bumpCalendarRefresh,
     ]
   );
 

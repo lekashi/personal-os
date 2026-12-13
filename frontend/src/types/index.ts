@@ -8,7 +8,7 @@ export type MainTabId =
   | "einstellungen";
 
 export type ThemeMode = "light" | "dark";
-export type StorageMode = "cloud" | "local" | "incognito";
+export type StorageMode = "cloud" | "local" | "incognito" | "secret_local";
 export type CalendarCategory = "local" | "external";
 export type CalendarViewMode = "month" | "day";
 export type RecurrenceType =
@@ -87,6 +87,8 @@ export interface CalendarOccurrence {
   recurrence_end?: string | null;
   location?: string | null;
   completed: boolean;
+  reminder_minutes?: number | null;
+  notified?: boolean;
   is_recurring_instance: boolean;
 }
 
@@ -101,6 +103,7 @@ export interface CalendarEventInput {
   recurrence_end?: string | null;
   location?: string | null;
   completed?: boolean;
+  reminder_minutes?: number | null;
   force?: boolean;
 }
 
@@ -379,6 +382,17 @@ export interface VoiceTurnResponse {
   input_tokens: number;
   output_tokens: number;
   estimated_cost_eur: number;
+  calendar_updated?: boolean;
+}
+
+export interface VoiceAudioTurnResponse {
+  transcript: string;
+  reply: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_eur: number;
+  calendar_updated?: boolean;
 }
 
 export interface KnowledgeGraphNode {
