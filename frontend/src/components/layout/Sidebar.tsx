@@ -37,29 +37,29 @@ interface StaticSubItem {
 
 const STATIC_SUB_NAV: Record<string, StaticSubItem[]> = {
   home: [
-    { id: "default", label: "Tages-Briefing", icon: Home },
-    { id: "voice", label: "Voice-Agent", icon: Mic, badge: "Phase 2" },
-    { id: "quick", label: "Schnellaktionen", icon: Sparkles },
+    { id: "default", label: "Kommandozentrale", icon: Home },
+    { id: "voice", label: "Atlas Voice-Agent", icon: Mic },
+    { id: "quick", label: "Studium & Fokus", icon: Sparkles },
   ],
   dashboard: [
-    { id: "default", label: "Übersicht & Fokus", icon: LayoutDashboard },
-    { id: "routines", label: "Routinen-Tracker", icon: Activity, badge: "Phase 2" },
-    { id: "server", label: "Hetzner & Pi Telemetrie", icon: Layers, badge: "Phase 2" },
+    { id: "default", label: "KI-Tages-Briefing", icon: LayoutDashboard },
+    { id: "voice", label: "Voice-Agent (Live)", icon: Mic },
+    { id: "routines", label: "Routinen & Klausuren", icon: Activity },
   ],
   studium: [
-    { id: "default", label: "LectureFlow Studio", icon: BookOpen, badge: "Phase 2" },
-    { id: "exams", label: "Klausur-Tracker", icon: Layers, badge: "Phase 2" },
-    { id: "formulas", label: "Formelsammlung & Quiz", icon: Sparkles, badge: "Phase 2" },
+    { id: "default", label: "Vorlesungen & Skript-KI", icon: BookOpen },
+    { id: "exams", label: "Klausur-Tracker & S-Pen", icon: Layers },
+    { id: "formulas", label: "Formelsammlung & Quiz", icon: Sparkles },
   ],
   gedaechtnis: [
-    { id: "default", label: "Knowledge Graph", icon: Network, badge: "Phase 2" },
-    { id: "notes", label: "Fakten & Notizen", icon: Database, badge: "Phase 2" },
-    { id: "search", label: "Semantische Suche", icon: Search, badge: "Phase 2" },
+    { id: "default", label: "Knowledge Graph", icon: Network },
+    { id: "notes", label: "Fakten & Notizen", icon: Database },
+    { id: "search", label: "Semantische KI-Suche", icon: Search },
   ],
   einstellungen: [
     { id: "anzeige", label: "Anzeige & Helligkeit", icon: Sliders },
-    { id: "api", label: "API & Dienste", icon: Key },
-    { id: "sync", label: "Synchronisation", icon: FolderSync },
+    { id: "api", label: "API, Drive & Stimme", icon: Key },
+    { id: "sync", label: "Google Drive Sync", icon: FolderSync },
     { id: "backup", label: "Backup & Datenbank", icon: Database },
   ],
 };

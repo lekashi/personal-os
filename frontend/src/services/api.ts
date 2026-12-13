@@ -7,9 +7,24 @@ import type {
   CalendarOccurrence,
   CloudChatDetail,
   CloudChatSummary,
+  DailyBriefing,
+  DailyQuizStats,
+  DriveStatus,
+  DriveSyncReport,
+  ExamSubmission,
+  FormulaItem,
+  FormulaVariable,
   GeminiModelInfo,
+  KnowledgeGraphEdge,
+  KnowledgeGraphNode,
+  LectureSession,
+  MemoryCategory,
+  MemoryItem,
+  QuizCard,
   SettingsUpdatePayload,
   StorageMode,
+  StudyCourse,
+  StudyExam,
   SystemStatus,
 } from "../types";
 
@@ -48,23 +63,30 @@ async function parseErrorResponse(res: Response): Promise<ApiError> {
       );
     }
     if (Array.isArray(detail) && detail.length > 0) {
-      return new ApiError(detail[0]?.msg || "Ungültige Eingabedaten.", res.status, "VALIDATION_ERROR");
+      return new ApiError(
+        detail[0]?.msg || "Ungültige Eingabedaten.",
+        res.status,
+        "VALIDATION_ERROR"
+      );
     }
   } catch {
-    // Fallback wenn Antwort kein JSON ist
+    // ignore non-json
   }
   return new ApiError(`Serverfehler (HTTP ${res.status})`, res.status);
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
   let res: Response;
   try {
     res = await fetch(url, {
       ...init,
-      headers: {
-        "Content-Type": "application/json",
-        ...(init?.headers || {}),
-      },
+      headers: isFormData
+        ? { ...(init?.headers || {}) }
+        : {
+            "Content-Type": "application/json",
+            ...(init?.headers || {}),
+          },
     });
   } catch {
     throw new ApiError(
@@ -104,6 +126,37 @@ export const api = {
 
   triggerSync: (): Promise<SystemStatus> =>
     requestJson<SystemStatus>("/api/sync/trigger", { method: "POST" }),
+
+  // Google Drive Sync
+  getDriveStatus: (): Promise<DriveStatus> =>
+    requestJson<DriveStatus>("/api/drive/status"),
+
+  saveDriveBrowserSession: (params: {
+    access_token: string;
+    expires_in: number;
+    user_email?: string;
+  }): Promise<DriveStatus> =>
+    requestJson<DriveStatus>("/api/drive/session", {
+      method: "POST",
+      body: JSON.stringify(params),
+    }),
+
+  getDriveOAuthUrl: (redirectUri: string): Promise<{ url: string }> =>
+    requestJson<{ url: string }>(
+      `/api/drive/oauth/url?redirect_uri=${encodeURIComponent(redirectUri)}`
+    ),
+
+  exchangeDriveOAuthCode: (code: string, redirectUri: string): Promise<DriveStatus> =>
+    requestJson<DriveStatus>("/api/drive/oauth/exchange", {
+      method: "POST",
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    }),
+
+  disconnectDrive: (): Promise<DriveStatus> =>
+    requestJson<DriveStatus>("/api/drive/disconnect", { method: "POST" }),
+
+  syncGoogleDriveNow: (): Promise<DriveSyncReport> =>
+    requestJson<DriveSyncReport>("/api/drive/sync", { method: "POST" }),
 
   // Settings
   getSettings: (): Promise<AppSettings> => requestJson<AppSettings>("/api/settings"),
@@ -174,17 +227,12 @@ export const api = {
       if ((err as Error)?.name === "AbortError") {
         return;
       }
-      throw new ApiError(
-        "Verbindung zum Backend unterbrochen.",
-        0,
-        "NETWORK_ERROR"
-      );
+      throw new ApiError("Verbindung zum Backend unterbrochen.", 0, "NETWORK_ERROR");
     }
 
     if (!res.ok) {
       throw await parseErrorResponse(res);
     }
-
     if (!res.body) {
       throw new ApiError("Streaming wird vom Browser nicht unterstützt.", 500);
     }
@@ -202,8 +250,7 @@ export const api = {
       buffer = events.pop() || "";
 
       for (const rawEvent of events) {
-        const lines = rawEvent.split("\n");
-        for (const line of lines) {
+        for (const line of rawEvent.split("\n")) {
           if (!line.startsWith("data: ")) continue;
           const jsonStr = line.slice(6).trim();
           if (!jsonStr) continue;
@@ -281,4 +328,307 @@ export const api = {
     filename
       ? `/api/backup/download?filename=${encodeURIComponent(filename)}`
       : "/api/backup/download",
+
+  // Studium: Kurse & Vorlesungen
+  listCourses: (): Promise<StudyCourse[]> =>
+    requestJson<StudyCourse[]>("/api/study/courses"),
+
+  createCourse: (payload: {
+    name: string;
+    short_code?: string;
+    semester?: string;
+    color?: string;
+  }): Promise<StudyCourse> =>
+    requestJson<StudyCourse>("/api/study/courses", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateCourse: (
+    courseId: string,
+    payload: Partial<{
+      name: string;
+      short_code: string;
+      semester: string;
+      status_quo_page: number;
+      master_summary: string;
+    }>
+  ): Promise<StudyCourse> =>
+    requestJson<StudyCourse>(`/api/study/courses/${encodeURIComponent(courseId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCourse: (courseId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(`/api/study/courses/${encodeURIComponent(courseId)}`, {
+      method: "DELETE",
+    }),
+
+  uploadCourseScript: (courseId: string, file: File): Promise<StudyCourse> => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return requestJson<StudyCourse>(
+      `/api/study/courses/${encodeURIComponent(courseId)}/upload-script`,
+      { method: "POST", body: fd }
+    );
+  },
+
+  listCourseSessions: (courseId: string): Promise<LectureSession[]> =>
+    requestJson<LectureSession[]>(
+      `/api/study/courses/${encodeURIComponent(courseId)}/sessions`
+    ),
+
+  createCourseSession: (
+    courseId: string,
+    params: {
+      title: string;
+      session_date?: string;
+      transcript?: string;
+      notes?: string;
+      audio_file?: File | Blob | null;
+      audio_filename?: string;
+      pdf_file?: File | null;
+    }
+  ): Promise<LectureSession> => {
+    const fd = new FormData();
+    fd.append("title", params.title);
+    if (params.session_date) fd.append("session_date", params.session_date);
+    if (params.transcript) fd.append("transcript", params.transcript);
+    if (params.notes) fd.append("notes", params.notes);
+    fd.append("auto_analyze", "true");
+    if (params.audio_file) {
+      fd.append(
+        "audio_file",
+        params.audio_file,
+        params.audio_filename || "vorlesung_aufnahme.webm"
+      );
+    }
+    if (params.pdf_file) {
+      fd.append("pdf_file", params.pdf_file);
+    }
+    return requestJson<LectureSession>(
+      `/api/study/courses/${encodeURIComponent(courseId)}/sessions`,
+      { method: "POST", body: fd }
+    );
+  },
+
+  reanalyzeSession: (sessionId: string): Promise<LectureSession> =>
+    requestJson<LectureSession>(
+      `/api/study/sessions/${encodeURIComponent(sessionId)}/reanalyze`,
+      { method: "POST" }
+    ),
+
+  deleteSession: (sessionId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(
+      `/api/study/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" }
+    ),
+
+  // Studium: Klausuren & S-Pen Lösungen
+  listExams: (): Promise<StudyExam[]> =>
+    requestJson<StudyExam[]>("/api/study/exams"),
+
+  createExam: (payload: {
+    course_id?: string | null;
+    subject: string;
+    exam_date: string;
+    exam_time?: string;
+    room?: string;
+    target_grade?: string;
+    topics?: string;
+    add_to_calendar?: boolean;
+  }): Promise<StudyExam> =>
+    requestJson<StudyExam>("/api/study/exams", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteExam: (examId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(`/api/study/exams/${encodeURIComponent(examId)}`, {
+      method: "DELETE",
+    }),
+
+  generateExamStudyPlan: (examId: string): Promise<StudyExam> =>
+    requestJson<StudyExam>(
+      `/api/study/exams/${encodeURIComponent(examId)}/generate-plan`,
+      { method: "POST" }
+    ),
+
+  generateMockExam: (
+    examId: string,
+    scope: "status_quo" | "full_script" = "full_script",
+    difficulty: "standard" | "challenging" = "standard"
+  ): Promise<StudyExam> =>
+    requestJson<StudyExam>(
+      `/api/study/exams/${encodeURIComponent(examId)}/generate-mock-exam`,
+      {
+        method: "POST",
+        body: JSON.stringify({ scope, difficulty }),
+      }
+    ),
+
+  listSubmissions: (examId?: string): Promise<ExamSubmission[]> =>
+    requestJson<ExamSubmission[]>(
+      examId
+        ? `/api/study/submissions?exam_id=${encodeURIComponent(examId)}`
+        : "/api/study/submissions"
+    ),
+
+  uploadHandwrittenSubmission: (params: {
+    title: string;
+    file: File;
+    exam_id?: string;
+    course_id?: string;
+    task_context?: string;
+  }): Promise<ExamSubmission> => {
+    const fd = new FormData();
+    fd.append("title", params.title);
+    fd.append("file", params.file);
+    if (params.exam_id) fd.append("exam_id", params.exam_id);
+    if (params.course_id) fd.append("course_id", params.course_id);
+    if (params.task_context) fd.append("task_context", params.task_context);
+    return requestJson<ExamSubmission>("/api/study/submissions", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
+  deleteSubmission: (submissionId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(
+      `/api/study/submissions/${encodeURIComponent(submissionId)}`,
+      { method: "DELETE" }
+    ),
+
+  // Studium: Formelsammlung & Quiz-Coach
+  listFormulas: (courseId?: string): Promise<FormulaItem[]> =>
+    requestJson<FormulaItem[]>(
+      courseId
+        ? `/api/study/formulas?course_id=${encodeURIComponent(courseId)}`
+        : "/api/study/formulas"
+    ),
+
+  extractCourseFormulas: (courseId: string): Promise<FormulaItem[]> =>
+    requestJson<FormulaItem[]>(
+      `/api/study/courses/${encodeURIComponent(courseId)}/extract-formulas`,
+      { method: "POST" }
+    ),
+
+  createManualFormula: (payload: {
+    course_id: string;
+    title: string;
+    latex: string;
+    variables?: FormulaVariable[];
+    category?: string;
+    exam_tip?: string;
+    source_page?: string;
+  }): Promise<FormulaItem> =>
+    requestJson<FormulaItem>("/api/study/formulas", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteFormula: (formulaId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(
+      `/api/study/formulas/${encodeURIComponent(formulaId)}`,
+      { method: "DELETE" }
+    ),
+
+  getDailyQuiz: (courseId?: string): Promise<DailyQuizStats> =>
+    requestJson<DailyQuizStats>(
+      courseId
+        ? `/api/study/quiz/daily?course_id=${encodeURIComponent(courseId)}`
+        : "/api/study/quiz/daily"
+    ),
+
+  generateQuizCards: (courseId: string, count = 6): Promise<QuizCard[]> =>
+    requestJson<QuizCard[]>("/api/study/quiz/generate", {
+      method: "POST",
+      body: JSON.stringify({ course_id: courseId, count }),
+    }),
+
+  evaluateQuizAnswer: (
+    cardId: string,
+    userAnswer: string
+  ): Promise<{ feedback: string; suggested_quality: number }> =>
+    requestJson(`/api/study/quiz/${encodeURIComponent(cardId)}/evaluate`, {
+      method: "POST",
+      body: JSON.stringify({ user_answer: userAnswer }),
+    }),
+
+  submitQuizReview: (cardId: string, quality: number): Promise<QuizCard> =>
+    requestJson<QuizCard>(`/api/study/quiz/${encodeURIComponent(cardId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ quality }),
+    }),
+
+  // KI-Tages-Briefing
+  getTodayBriefing: (autoGenerate = true): Promise<DailyBriefing> =>
+    requestJson<DailyBriefing>(`/api/briefing/today?auto_generate=${autoGenerate}`),
+
+  regenerateBriefing: (): Promise<DailyBriefing> =>
+    requestJson<DailyBriefing>("/api/briefing/generate", { method: "POST" }),
+
+  // Gedächtnis & Knowledge Graph
+  listMemoryItems: (category?: string, query?: string): Promise<MemoryItem[]> => {
+    const params = new URLSearchParams();
+    if (category) params.set("category", category);
+    if (query) params.set("q", query);
+    const qs = params.toString();
+    return requestJson<MemoryItem[]>(`/api/memory/items${qs ? `?${qs}` : ""}`);
+  },
+
+  createMemoryItem: (payload: {
+    title: string;
+    content: string;
+    category: MemoryCategory;
+    tags?: string;
+    pinned?: boolean;
+  }): Promise<MemoryItem> =>
+    requestJson<MemoryItem>("/api/memory/items", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateMemoryItem: (
+    itemId: string,
+    payload: Partial<{
+      title: string;
+      content: string;
+      category: MemoryCategory;
+      tags: string;
+      pinned: boolean;
+    }>
+  ): Promise<MemoryItem> =>
+    requestJson<MemoryItem>(`/api/memory/items/${encodeURIComponent(itemId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMemoryItem: (itemId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(`/api/memory/items/${encodeURIComponent(itemId)}`, {
+      method: "DELETE",
+    }),
+
+  getKnowledgeGraph: (): Promise<{
+    nodes: KnowledgeGraphNode[];
+    edges: KnowledgeGraphEdge[];
+  }> => requestJson("/api/memory/graph"),
+
+  askSecondBrain: (
+    query: string
+  ): Promise<{ answer: string; sources_checked: number }> =>
+    requestJson("/api/memory/ask", {
+      method: "POST",
+      body: JSON.stringify({ query }),
+    }),
+
+  // Voice-Agent WebSocket URL
+  getVoiceWebSocketUrl: (model?: string, voice?: string): string => {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const params = new URLSearchParams();
+    if (model) params.set("model", model);
+    if (voice) params.set("voice", voice);
+    const qs = params.toString();
+    return `${proto}//${window.location.host}/api/voice/ws${qs ? `?${qs}` : ""}`;
+  },
 };

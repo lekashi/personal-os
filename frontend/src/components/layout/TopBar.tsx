@@ -18,16 +18,15 @@ interface NavTabConfig {
   id: MainTabId;
   label: string;
   icon: React.FC<{ className?: string }>;
-  phase2?: boolean;
 }
 
 const MAIN_TABS: NavTabConfig[] = [
-  { id: "home", label: "Home", icon: Home, phase2: true },
+  { id: "home", label: "Home", icon: Home },
   { id: "chat", label: "Chat", icon: MessageSquare },
-  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, phase2: true },
+  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
   { id: "kalender", label: "Kalender", icon: Calendar },
-  { id: "studium", label: "Studium", icon: GraduationCap, phase2: true },
-  { id: "gedaechtnis", label: "Gedächtnis", icon: Brain, phase2: true },
+  { id: "studium", label: "Studium", icon: GraduationCap },
+  { id: "gedaechtnis", label: "Gedächtnis", icon: Brain },
 ];
 
 export const TopBar: React.FC = () => {

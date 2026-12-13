@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
@@ -13,17 +15,31 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "gemini_api_key": "",
     "default_gemini_model": DEFAULT_GEMINI_MODEL,
     "gdrive_client_id": "",
+    "gdrive_client_secret": "",
     "gdrive_folder_id": "",
+    "gdrive_resolved_folder_id": "",
+    "gdrive_access_token": "",
+    "gdrive_refresh_token": "",
+    "gdrive_token_expires_at": "",
+    "gdrive_user_email": "",
     "ai_name": "Atlas",
     "ai_voice": "Puck",
     "sync_mode": "auto",
     "last_sync_at": "",
     "sync_status": "synced",
+    "last_sync_summary": "",
     "auto_backup_enabled": "true",
     "auto_backup_time": "03:00",
     "last_backup_at": "",
     "last_backup_filename": "",
 }
+
+_auto_sync_hook: Callable[[], None] | None = None
+
+
+def register_auto_sync_hook(hook: Callable[[], None]) -> None:
+    global _auto_sync_hook
+    _auto_sync_hook = hook
 
 
 def ensure_default_settings(db: Session) -> None:
@@ -88,6 +104,22 @@ def resolve_gemini_api_key(db: Session) -> tuple[str, str]:
     return "", "none"
 
 
+def is_gdrive_token_active(raw: dict[str, str]) -> bool:
+    if raw.get("gdrive_refresh_token", "").strip() and raw.get("gdrive_client_secret", "").strip():
+        return True
+    token = raw.get("gdrive_access_token", "").strip()
+    exp_str = raw.get("gdrive_token_expires_at", "").strip()
+    if not token or not exp_str:
+        return False
+    try:
+        exp_dt = datetime.fromisoformat(exp_str)
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        return exp_dt > datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
 def build_settings_response(db: Session) -> SettingsResponse:
     raw = get_raw_settings_map(db)
     effective_key, source = resolve_gemini_api_key(db)
@@ -99,6 +131,7 @@ def build_settings_response(db: Session) -> SettingsResponse:
 
     theme_mode = "light" if raw.get("theme_mode") == "light" else "dark"
     sync_mode = "manual" if raw.get("sync_mode") == "manual" else "auto"
+    drive_connected = is_gdrive_token_active(raw)
 
     return SettingsResponse(
         theme_mode=theme_mode,
@@ -108,12 +141,17 @@ def build_settings_response(db: Session) -> SettingsResponse:
         gemini_key_source=source,  # type: ignore[arg-type]
         default_gemini_model=normalize_gemini_model(raw.get("default_gemini_model")),
         gdrive_client_id=raw.get("gdrive_client_id", ""),
+        gdrive_client_secret_configured=bool(raw.get("gdrive_client_secret", "").strip()),
         gdrive_folder_id=raw.get("gdrive_folder_id", ""),
+        gdrive_connected=drive_connected,
+        gdrive_user_email=raw.get("gdrive_user_email", ""),
+        gdrive_token_expires_at=raw.get("gdrive_token_expires_at") or None,
         ai_name=raw.get("ai_name") or "Atlas",
         ai_voice=raw.get("ai_voice") or "Puck",
         sync_mode=sync_mode,
         last_sync_at=raw.get("last_sync_at") or None,
         sync_status=raw.get("sync_status") or "synced",
+        last_sync_summary=raw.get("last_sync_summary", ""),
         auto_backup_enabled=raw.get("auto_backup_enabled", "true").lower() == "true",
         auto_backup_time=raw.get("auto_backup_time") or "03:00",
         last_backup_at=raw.get("last_backup_at") or None,
@@ -134,8 +172,16 @@ def update_settings(db: Session, payload: SettingsUpdateRequest) -> SettingsResp
         set_setting(db, "default_gemini_model", payload.default_gemini_model.strip(), commit=False)
     if payload.gdrive_client_id is not None:
         set_setting(db, "gdrive_client_id", payload.gdrive_client_id.strip(), commit=False)
+    if payload.clear_gdrive_client_secret:
+        set_setting(db, "gdrive_client_secret", "", commit=False)
+    elif payload.gdrive_client_secret is not None and payload.gdrive_client_secret.strip():
+        set_setting(db, "gdrive_client_secret", payload.gdrive_client_secret.strip(), commit=False)
     if payload.gdrive_folder_id is not None:
-        set_setting(db, "gdrive_folder_id", payload.gdrive_folder_id.strip(), commit=False)
+        old_folder = get_raw_settings_map(db).get("gdrive_folder_id", "")
+        new_folder = payload.gdrive_folder_id.strip()
+        set_setting(db, "gdrive_folder_id", new_folder, commit=False)
+        if new_folder != old_folder:
+            set_setting(db, "gdrive_resolved_folder_id", "", commit=False)
     if payload.ai_name is not None:
         set_setting(db, "ai_name", payload.ai_name.strip() or "Atlas", commit=False)
     if payload.ai_voice is not None:
@@ -147,7 +193,6 @@ def update_settings(db: Session, payload: SettingsUpdateRequest) -> SettingsResp
     if payload.auto_backup_time is not None:
         set_setting(db, "auto_backup_time", payload.auto_backup_time, commit=False)
 
-    # Wenn automatische Synchronisation aktiv ist, Sync-Zeitstempel mitschreiben
     raw = get_raw_settings_map(db)
     effective_sync_mode = payload.sync_mode or raw.get("sync_mode", "auto")
     if effective_sync_mode == "auto":
@@ -159,10 +204,15 @@ def update_settings(db: Session, payload: SettingsUpdateRequest) -> SettingsResp
 
 
 def touch_auto_sync(db: Session) -> None:
-    """Aktualisiert last_sync_at bei Datenänderungen, falls Auto-Sync aktiviert ist."""
+    """Aktualisiert last_sync_at und stößt bei aktivem Auto-Sync + Drive-Verbindung den Hintergrund-Sync an."""
     raw = get_raw_settings_map(db)
     if raw.get("sync_mode", "auto") == "auto":
-        set_setting(db, "last_sync_at", datetime.now(timezone.utc).isoformat(), commit=True)
+        set_setting(db, "last_sync_at", datetime.now(timezone.utc).isoformat(), commit=False)
         set_setting(db, "sync_status", "synced", commit=True)
+        if is_gdrive_token_active(raw) and _auto_sync_hook is not None:
+            try:
+                _auto_sync_hook()
+            except Exception:
+                pass
     else:
         set_setting(db, "sync_status", "pending", commit=True)

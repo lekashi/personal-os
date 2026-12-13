@@ -126,12 +126,23 @@ export const BottomStatusBar: React.FC = () => {
         <button
           type="button"
           onClick={handleQuickSync}
-          title="Jetzt synchronisieren"
-          className="flex items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-slate-200/70 dark:hover:bg-zinc-800"
+          title={
+            systemStatus?.last_sync_summary
+              ? `${systemStatus.last_sync_summary} — Klicken zum Synchronisieren`
+              : "Jetzt synchronisieren"
+          }
+          className="flex items-center gap-1.5 rounded px-1.5 py-0.5 transition hover:bg-slate-200/70 dark:hover:bg-zinc-800"
         >
           <RefreshCw className={`h-3 w-3 ${syncing ? "animate-spin text-indigo-500" : ""}`} />
+          {systemStatus?.gdrive_connected && (
+            <span
+              title="Google Drive (PersonalOS_Sync) verbunden"
+              className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"
+            />
+          )}
           <span className="hidden sm:inline">
-            Sync ({systemStatus?.sync_mode === "manual" ? "Manuell" : "Auto"}):{" "}
+            {systemStatus?.gdrive_connected ? "Drive-Sync" : "Sync"} (
+            {systemStatus?.sync_mode === "manual" ? "Manuell" : "Auto"}):{" "}
           </span>
           <span className="font-medium text-slate-700 dark:text-zinc-300">
             {formatShortTimestamp(systemStatus?.last_sync_at)}

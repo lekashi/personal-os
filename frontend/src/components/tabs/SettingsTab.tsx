@@ -2,13 +2,16 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   CheckCircle2,
   Clock,
+  Cloud,
   Coins,
   Database,
   Download,
   FolderSync,
   HardDrive,
   Key,
+  Link2,
   Loader2,
+  LogOut,
   Moon,
   RefreshCw,
   Shield,
@@ -20,7 +23,8 @@ import {
 } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { ApiError, api } from "../../services/api";
-import type { BackupStatus } from "../../types";
+import { connectGoogleDriveViaPopup } from "../../services/googleDriveAuth";
+import type { BackupStatus, DriveStatus, DriveSyncReport } from "../../types";
 
 const AI_VOICES = [
   { id: "Puck", label: "Puck (Dynamisch & Klar)" },
@@ -60,15 +64,22 @@ export const SettingsTab: React.FC = () => {
     saveSettings,
     triggerManualSync,
     refreshStatus,
+    refreshSettings,
   } = useApp();
 
   // API & Dienste Formular
   const [apiKeyInput, setApiKeyInput] = useState<string>("");
   const [defaultModel, setDefaultModel] = useState<string>("gemini-3.5-flash-lite");
   const [gdriveClientId, setGdriveClientId] = useState<string>("");
-  const [gdriveFolderId, setGdriveFolderId] = useState<string>("");
+  const [gdriveClientSecret, setGdriveClientSecret] = useState<string>("");
+  const [gdriveFolderId, setGdriveFolderId] = useState<string>("PersonalOS_Sync");
   const [aiName, setAiName] = useState<string>("Atlas");
   const [aiVoice, setAiVoice] = useState<string>("Puck");
+
+  // Google Drive Status & Sync-Bericht
+  const [driveStatus, setDriveStatus] = useState<DriveStatus | null>(null);
+  const [lastSyncReport, setLastSyncReport] = useState<DriveSyncReport | null>(null);
+  const [connectingDrive, setConnectingDrive] = useState<boolean>(false);
 
   // Backup State
   const [backupStatus, setBackupStatus] = useState<BackupStatus | null>(null);
@@ -86,29 +97,30 @@ export const SettingsTab: React.FC = () => {
     setToast({ type, text });
     window.setTimeout(() => {
       setToast((prev) => (prev?.text === text ? null : prev));
-    }, 4500);
+    }, 5000);
   };
 
-  const loadBackupInfo = useCallback(async () => {
+  const loadBackupAndDriveInfo = useCallback(async () => {
     try {
-      const b = await api.getBackupStatus();
+      const [b, d] = await Promise.all([api.getBackupStatus(), api.getDriveStatus()]);
       setBackupStatus(b);
       setAutoBackupEnabled(b.auto_backup_enabled);
       setAutoBackupTime(b.auto_backup_time);
+      setDriveStatus(d);
     } catch {
       // ignore offline
     }
   }, []);
 
   useEffect(() => {
-    void loadBackupInfo();
-  }, [loadBackupInfo]);
+    void loadBackupAndDriveInfo();
+  }, [loadBackupAndDriveInfo]);
 
   useEffect(() => {
     if (!settings) return;
     setDefaultModel(settings.default_gemini_model);
     setGdriveClientId(settings.gdrive_client_id);
-    setGdriveFolderId(settings.gdrive_folder_id);
+    setGdriveFolderId(settings.gdrive_folder_id || "PersonalOS_Sync");
     setAiName(settings.ai_name);
     setAiVoice(settings.ai_voice);
     setAutoBackupEnabled(settings.auto_backup_enabled);
@@ -122,12 +134,15 @@ export const SettingsTab: React.FC = () => {
         gemini_api_key: apiKeyInput.trim() || undefined,
         default_gemini_model: defaultModel,
         gdrive_client_id: gdriveClientId,
-        gdrive_folder_id: gdriveFolderId,
+        gdrive_client_secret: gdriveClientSecret.trim() || undefined,
+        gdrive_folder_id: gdriveFolderId.trim() || "PersonalOS_Sync",
         ai_name: aiName,
         ai_voice: aiVoice,
       });
       setApiKeyInput("");
-      showToast("ok", "API- & Dienst-Einstellungen erfolgreich im Backend gespeichert.");
+      setGdriveClientSecret("");
+      await loadBackupAndDriveInfo();
+      showToast("ok", "Einstellungen für Gemini, Google Drive & Atlas erfolgreich gespeichert.");
     } catch (err) {
       showToast("err", err instanceof ApiError ? err.message : "Speichern fehlgeschlagen.");
     } finally {
@@ -164,13 +179,61 @@ export const SettingsTab: React.FC = () => {
     }
   };
 
+  const handleConnectGoogleDrive = async () => {
+    const cid = (gdriveClientId || settings?.gdrive_client_id || "").trim();
+    if (!cid) {
+      showToast("err", "Bitte trage zuerst deine Google Drive OAuth Client-ID ein.");
+      return;
+    }
+    setConnectingDrive(true);
+    try {
+      // Falls Client-ID gerade erst ins Feld eingetippt wurde, vorab speichern
+      if (cid !== settings?.gdrive_client_id || gdriveFolderId !== settings?.gdrive_folder_id) {
+        await saveSettings({
+          gdrive_client_id: cid,
+          gdrive_folder_id: gdriveFolderId.trim() || "PersonalOS_Sync",
+        });
+      }
+      const status = await connectGoogleDriveViaPopup(cid);
+      setDriveStatus(status);
+      await Promise.all([refreshSettings(), refreshStatus()]);
+      showToast(
+        "ok",
+        `Google Drive verbunden${status.user_email ? ` (${status.user_email})` : ""}! Starte ersten Sync…`
+      );
+      // Direkt ersten bidirektionalen Sync mit PersonalOS_Sync ausführen
+      const report = await api.syncGoogleDriveNow();
+      setLastSyncReport(report);
+      await Promise.all([loadBackupAndDriveInfo(), refreshStatus()]);
+    } catch (err) {
+      showToast(
+        "err",
+        err instanceof Error ? err.message : "Google-Drive-Anmeldung fehlgeschlagen."
+      );
+    } finally {
+      setConnectingDrive(false);
+    }
+  };
+
+  const handleDisconnectDrive = async () => {
+    try {
+      const st = await api.disconnectDrive();
+      setDriveStatus(st);
+      setLastSyncReport(null);
+      await Promise.all([refreshSettings(), refreshStatus()]);
+      showToast("ok", "Google Drive Sitzung getrennt.");
+    } catch (err) {
+      showToast("err", err instanceof ApiError ? err.message : "Trennen fehlgeschlagen.");
+    }
+  };
+
   const handleToggleSyncMode = async (mode: "auto" | "manual") => {
     try {
       await saveSettings({ sync_mode: mode });
       showToast(
         "ok",
         mode === "auto"
-          ? "Automatische Synchronisation aktiviert."
+          ? "Automatische Echtzeit-Synchronisation aktiviert."
           : "Manuelle Synchronisation aktiviert."
       );
     } catch (err) {
@@ -181,8 +244,21 @@ export const SettingsTab: React.FC = () => {
   const handleManualSyncNow = async () => {
     setSyncingNow(true);
     try {
-      await triggerManualSync();
-      showToast("ok", "Datenbank & Gerätestatus erfolgreich synchronisiert.");
+      if (driveStatus?.connected) {
+        const report = await api.syncGoogleDriveNow();
+        setLastSyncReport(report);
+        await Promise.all([triggerManualSync(), loadBackupAndDriveInfo()]);
+        showToast(
+          "ok",
+          `PersonalOS_Sync abgeschlossen: ↑${report.uploaded} hochgeladen, ↓${report.downloaded} geladen.`
+        );
+      } else {
+        await triggerManualSync();
+        showToast(
+          "ok",
+          "Lokaler SQLite-Checkpoint ausgeführt. Verbinde Google Drive für den Cloud-Ordner-Sync."
+        );
+      }
     } catch (err) {
       showToast("err", err instanceof ApiError ? err.message : "Synchronisation fehlgeschlagen.");
     } finally {
@@ -194,7 +270,7 @@ export const SettingsTab: React.FC = () => {
     setCreatingBackup(true);
     try {
       const info = await api.createManualBackup();
-      await Promise.all([loadBackupInfo(), refreshStatus()]);
+      await Promise.all([loadBackupAndDriveInfo(), refreshStatus()]);
       showToast("ok", `SQLite-Backup gesichert: ${info.filename} (${formatBytes(info.size_bytes)})`);
     } catch (err) {
       showToast("err", err instanceof ApiError ? err.message : "Backup fehlgeschlagen.");
@@ -211,10 +287,13 @@ export const SettingsTab: React.FC = () => {
         auto_backup_enabled: enabled,
         auto_backup_time: timeHm,
       });
-      await loadBackupInfo();
+      await loadBackupAndDriveInfo();
       showToast("ok", "Zeitplan für das automatische Nacht-Backup aktualisiert.");
     } catch (err) {
-      showToast("err", err instanceof ApiError ? err.message : "Zeitplan konnte nicht gespeichert werden.");
+      showToast(
+        "err",
+        err instanceof ApiError ? err.message : "Zeitplan konnte nicht gespeichert werden."
+      );
     }
   };
 
@@ -227,10 +306,10 @@ export const SettingsTab: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-bold text-slate-900 dark:text-zinc-100">
-              System-Einstellungen
+              System-Einstellungen (Atlas)
             </h1>
             <p className="text-xs text-slate-500 sm:text-sm dark:text-zinc-400">
-              Anzeige, Gemini API, Synchronisation & SQLite-Datensicherung (`./data/personal_os.db`)
+              Anzeige, Gemini API, Google Drive (`PersonalOS_Sync`), Voice-Agent & SQLite-Backup
             </p>
           </div>
 
@@ -265,7 +344,6 @@ export const SettingsTab: React.FC = () => {
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-6 md:grid-cols-2">
-            {/* Light / Dark Mode Switch */}
             <div>
               <label className="mb-2 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
                 Design-Modus
@@ -299,7 +377,6 @@ export const SettingsTab: React.FC = () => {
               </div>
             </div>
 
-            {/* Stufenloser Helligkeitsregler */}
             <div>
               <div className="mb-2 flex items-center justify-between">
                 <label
@@ -353,7 +430,7 @@ export const SettingsTab: React.FC = () => {
           </div>
         </section>
 
-        {/* ==================== 2. API & DIENSTE ==================== */}
+        {/* ==================== 2. API, DRIVE-CONFIG & STIMME ==================== */}
         <section
           id="settings-sec-api"
           className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
@@ -363,10 +440,10 @@ export const SettingsTab: React.FC = () => {
               <Key className="h-5 w-5 text-indigo-500" />
               <div>
                 <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
-                  API & Dienste
+                  Gemini API, Google Drive OAuth & Atlas Stimme
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-zinc-400">
-                  Google Gemini API-Anbindung (`google-genai`) sowie Vorbereitung für Google Drive & Voice
+                  Zentrale Zugangsdaten für Chat, Skript-KI, Tages-Briefing, Gemini Live Voice & Drive
                 </p>
               </div>
             </div>
@@ -385,7 +462,6 @@ export const SettingsTab: React.FC = () => {
             </span>
           </div>
 
-          {/* API-Monitor Detailkarte */}
           {usage && (
             <div className="mt-4 grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 sm:grid-cols-4 dark:border-zinc-800 dark:bg-zinc-950/60">
               <div>
@@ -429,11 +505,10 @@ export const SettingsTab: React.FC = () => {
           )}
 
           <div className="mt-4 space-y-4">
-            {/* Gemini API Key */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               <div className="md:col-span-2">
                 <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                  Google Gemini API Key (wird geschützt im Backend gespeichert)
+                  Google Gemini API Key (im Backend gespeichert)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -490,74 +565,63 @@ export const SettingsTab: React.FC = () => {
               </div>
             </div>
 
-            {/* Phase 2 Vorbereitungsfelder: Google Drive & KI-Name / Stimme */}
-            <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-4 dark:border-zinc-700 dark:bg-zinc-950/40">
-              <div className="mb-3 flex items-center justify-between">
-                <span className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
-                  Vorbereitete Modul-Konfiguration (Phase 2)
-                </span>
-                <span className="rounded-md bg-indigo-500/10 px-2 py-0.5 text-[10px] font-semibold text-indigo-600 dark:text-indigo-400">
-                  Wird bereits persistent gespeichert
-                </span>
+            {/* Aktive Google Drive & Atlas Voice Konfiguration */}
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2 dark:border-zinc-800 dark:bg-zinc-950/40">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  Google Drive OAuth Client-ID
+                </label>
+                <input
+                  type="text"
+                  value={gdriveClientId}
+                  onChange={(e) => setGdriveClientId(e.target.value)}
+                  placeholder="xxxx.apps.googleusercontent.com"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                />
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                    Google Drive OAuth Client-ID
-                  </label>
-                  <input
-                    type="text"
-                    value={gdriveClientId}
-                    onChange={(e) => setGdriveClientId(e.target.value)}
-                    placeholder="xxxx.apps.googleusercontent.com"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  Google Drive Ziel-Ordner-ID oder Name (`PersonalOS_Sync`)
+                </label>
+                <input
+                  type="text"
+                  value={gdriveFolderId}
+                  onChange={(e) => setGdriveFolderId(e.target.value)}
+                  placeholder="PersonalOS_Sync oder Drive-Ordner-ID"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                />
+              </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                    Google Drive Ziel-Ordner-ID (`PersonalOS_Sync`)
-                  </label>
-                  <input
-                    type="text"
-                    value={gdriveFolderId}
-                    onChange={(e) => setGdriveFolderId(e.target.value)}
-                    placeholder="z. B. 1AbCdEfGhIjKlMnOpQrStUvWxYz"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  KI-Assistenten-Name
+                </label>
+                <input
+                  type="text"
+                  value={aiName}
+                  onChange={(e) => setAiName(e.target.value)}
+                  placeholder="Atlas"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                />
+              </div>
 
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                    KI-Assistenten-Name
-                  </label>
-                  <input
-                    type="text"
-                    value={aiName}
-                    onChange={(e) => setAiName(e.target.value)}
-                    placeholder="Atlas"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
-
-                <div>
-                  <label className="mb-1 flex items-center gap-1 text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                    <Volume2 className="h-3.5 w-3.5 text-indigo-500" />
-                    <span>KI-Stimme (Phase 2 Voice-Agent)</span>
-                  </label>
-                  <select
-                    value={aiVoice}
-                    onChange={(e) => setAiVoice(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                  >
-                    {AI_VOICES.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div>
+                <label className="mb-1 flex items-center gap-1 text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  <Volume2 className="h-3.5 w-3.5 text-indigo-500" />
+                  <span>KI-Stimme (Gemini Live Voice-Agent)</span>
+                </label>
+                <select
+                  value={aiVoice}
+                  onChange={(e) => setAiVoice(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                >
+                  {AI_VOICES.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -573,26 +637,93 @@ export const SettingsTab: React.FC = () => {
                 ) : (
                   <CheckCircle2 className="h-4 w-4" />
                 )}
-                <span>API & Dienste speichern</span>
+                <span>API, Drive & Stimme speichern</span>
               </button>
             </div>
           </div>
         </section>
 
-        {/* ==================== 3. SYNCHRONISATION ==================== */}
+        {/* ==================== 3. GOOGLE DRIVE SYNCHRONISATION ==================== */}
         <section
           id="settings-sec-sync"
           className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
         >
-          <div className="flex items-center gap-2.5 border-b border-slate-100 pb-3 dark:border-zinc-800">
-            <FolderSync className="h-5 w-5 text-indigo-500" />
-            <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
-                Synchronisation
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-zinc-400">
-                Steuerung des Abgleichs zwischen Desktop-PC, Galaxy Tab S8 und Hetzner-Datenbank
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-zinc-800">
+            <div className="flex items-center gap-2.5">
+              <FolderSync className="h-5 w-5 text-indigo-500" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+                  Google Drive Synchronisation (`PersonalOS_Sync`)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  Bidirektionaler Abgleich von Vorlesungs-PDFs, Skripten, Lösungen & SQLite-Backups
+                </p>
+              </div>
+            </div>
+
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
+                driveStatus?.connected
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "bg-slate-200/80 text-slate-600 dark:bg-zinc-800 dark:text-zinc-400"
+              }`}
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              {driveStatus?.connected
+                ? `Verbunden${driveStatus.user_email ? ` · ${driveStatus.user_email}` : ""}`
+                : "Nicht verbunden"}
+            </span>
+          </div>
+
+          {/* OAuth Verbindungs-Box */}
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+            <div className="space-y-0.5 text-xs">
+              <p className="font-semibold text-slate-800 dark:text-zinc-200">
+                Zielordner:{" "}
+                <code className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono dark:bg-zinc-800">
+                  {driveStatus?.target_folder_spec || gdriveFolderId || "PersonalOS_Sync"}
+                </code>
+                {driveStatus?.resolved_folder_id && (
+                  <span className="ml-2 text-slate-400 dark:text-zinc-500">
+                    (ID: {driveStatus.resolved_folder_id.slice(0, 12)}…)
+                  </span>
+                )}
               </p>
+              <p className="text-slate-500 dark:text-zinc-400">
+                Synchronisierte Dateien im Index: {driveStatus?.tracked_files_count ?? 0} ·{" "}
+                {driveStatus?.last_sync_summary || "Bereit für Synchronisation"}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={connectingDrive}
+                onClick={() => void handleConnectGoogleDrive()}
+                className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {connectingDrive ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Link2 className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {driveStatus?.connected
+                    ? "Token erneuern & Sync"
+                    : "Mit Google Drive verbinden"}
+                </span>
+              </button>
+
+              {driveStatus?.connected && (
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnectDrive()}
+                  className="flex items-center gap-1 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Trennen</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -641,6 +772,29 @@ export const SettingsTab: React.FC = () => {
               </button>
             </div>
           </div>
+
+          {lastSyncReport && (
+            <div className="mt-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-950 dark:text-emerald-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <span>
+                  Sync-Ergebnis für `{lastSyncReport.folder_name}`: ↑{lastSyncReport.uploaded}{" "}
+                  hochgeladen · ↓{lastSyncReport.downloaded} heruntergeladen ·{" "}
+                  {lastSyncReport.imported_courses} neue Skript(e) importiert
+                </span>
+                <span>{lastSyncReport.backed_up_db ? "SQLite-Backup aktualisiert ✓" : ""}</span>
+              </div>
+              {lastSyncReport.synced_files.length > 0 && (
+                <p className="mt-1.5 font-mono text-[11px] opacity-85">
+                  Dateien: {lastSyncReport.synced_files.join(", ")}
+                </p>
+              )}
+              {lastSyncReport.errors.length > 0 && (
+                <p className="mt-1.5 text-rose-600 dark:text-rose-300">
+                  Hinweise: {lastSyncReport.errors.join(" | ")}
+                </p>
+              )}
+            </div>
+          )}
         </section>
 
         {/* ==================== 4. BACKUP & DATENBANK ==================== */}
@@ -669,7 +823,6 @@ export const SettingsTab: React.FC = () => {
           </div>
 
           <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
-            {/* Manuelle Backup-Aktionen */}
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-zinc-800 dark:bg-zinc-950/50">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
                 Manuelle Sicherung
@@ -711,7 +864,6 @@ export const SettingsTab: React.FC = () => {
               </p>
             </div>
 
-            {/* Geplantes automatisches Nacht-Backup */}
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-zinc-800 dark:bg-zinc-950/50">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
@@ -761,7 +913,6 @@ export const SettingsTab: React.FC = () => {
             </div>
           </div>
 
-          {/* Liste der letzten gespeicherten Server-Backups */}
           {backupStatus && backupStatus.recent_backups.length > 0 && (
             <div className="mt-4">
               <h4 className="mb-2 text-xs font-semibold text-slate-600 dark:text-zinc-400">

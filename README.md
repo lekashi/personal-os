@@ -1,6 +1,14 @@
-# Personal OS — Phase 1 (Modular Monorepo PWA)
+# Personal OS (Atlas) — Phase 1 & Phase 2 (Modular Monorepo PWA)
 
-Persönliches, selbstgehostetes **Personal OS** (Web-App / installierbare PWA) für **24/7-Betrieb in Docker** auf einem **Hetzner-Cloud-Server (via Tailscale)** sowie kompatibel mit **ARM64 / Raspberry Pi** — optimiert für **Desktop-PC** und **Samsung Galaxy Tab S8** (inkl. Split-Screen-Modus).
+Persönliches, selbstgehostetes **Personal OS** (Web-App / installierbare PWA) für **24/7-Betrieb in Docker** auf einem **Hetzner-Cloud-Server (via Tailscale)** sowie kompatibel mit **ARM64 / Raspberry Pi** — optimiert für **Desktop-PC** und **Samsung Galaxy Tab S8** (inkl. S-Pen & Split-Screen-Modus).
+
+### Funktionsumfang (Phase 1 & Phase 2 komplett)
+- **KI-Chat (`gemini-3.5-flash-lite`, `gemini-3.5-flash`, `gemini-3.5-pro`):** SSE-Streaming, Cloud-SQLite / Lokal (`localStorage`) / Inkognito + Live-Token- & Euro-Monitor.
+- **Zwei-Ebenen-Kalender:** Lokaler Routinen-Kalender & Externer/Sync-Kalender inkl. Wiederholungen und automatischer Backend-Konflikterkennung.
+- **Google Drive Synchronisation (`PersonalOS_Sync`):** OAuth-Popup-Login mit hinterlegter Client-ID, bidirektionaler Abgleich von Vorlesungs-PDFs, Skripten, Lösungen & SQLite-Backups (Echtzeit-Auto-Sync & Manuell).
+- **Studium (LectureFlow & Skript-KI):** Kursskript-Upload, Audio-/Live-Vorlesungsaufnahme mit KI-Skript-Abgleich, Klausur-Countdowns, KI-Lernplan-Generator, 90-Minuten-Probeklausuren, S-Pen-Lösungskorrektur (Samsung Notes), KaTeX-Formelsammlung & tägliches 3-Fragen-Spaced-Repetition-Quiz (SM-2).
+- **Dashboard & Voice-Agent (`Atlas` / `Puck`):** KI-Tages-Briefing und bidirektionaler Echtzeit-Sprach-Assistent über die **Gemini Live API** (WebSocket PCM Audio-Stream + Live-Tools).
+- **Gedächtnis & Knowledge Graph:** Interaktiver Wissensgraph, Langzeit-Faktenspeicher und semantische KI-Suche.
 
 ---
 

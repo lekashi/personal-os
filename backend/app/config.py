@@ -11,9 +11,17 @@ DATABASE_PATH = Path(
     os.getenv("DATABASE_PATH", str(REPO_ROOT / "data" / "personal_os.db"))
 ).resolve()
 
+DATA_DIR = DATABASE_PATH.parent
+
 BACKUP_DIR = Path(
-    os.getenv("BACKUP_DIR", str(REPO_ROOT / "data" / "backups"))
+    os.getenv("BACKUP_DIR", str(DATA_DIR / "backups"))
 ).resolve()
+
+STUDY_DIR = (DATA_DIR / "study").resolve()
+COURSES_DIR = (STUDY_DIR / "courses").resolve()
+SESSIONS_DIR = (STUDY_DIR / "sessions").resolve()
+SUBMISSIONS_DIR = (STUDY_DIR / "submissions").resolve()
+SYNC_EXPORT_DIR = (DATA_DIR / "sync").resolve()
 
 APP_TIMEZONE_NAME = os.getenv("TZ", "Europe/Berlin")
 try:
@@ -24,6 +32,14 @@ except Exception:
 ENV_GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+# Offizielle Gemini Live API Modelle (Prioritätsreihenfolge für Echtzeit-Voice-Agent)
+GEMINI_LIVE_MODELS: list[str] = [
+    "gemini-4-live",
+    "gemini-3.8-live",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+    "gemini-2.0-flash-live-001",
+]
 
 # Offizielle Google Gemini 3.5 API-Modelle inkl. geschätzter Preise in EUR pro 1 Mio. Tokens
 GEMINI_MODELS: list[dict[str, Any]] = [
@@ -54,8 +70,12 @@ GEMINI_MODELS: list[dict[str, Any]] = [
 ]
 
 MODEL_PRICING_MAP: dict[str, tuple[float, float]] = {
-    m["id"]: (float(m["input_eur_per_1m"]), float(m["output_eur_per_1m"]))
-    for m in GEMINI_MODELS
+    **{
+        m["id"]: (float(m["input_eur_per_1m"]), float(m["output_eur_per_1m"]))
+        for m in GEMINI_MODELS
+    },
+    "gemini-4-live": (0.65, 2.60),
+    "gemini-3.8-live": (0.65, 2.60),
 }
 
 SUPPORTED_GEMINI_MODEL_IDS: set[str] = {m["id"] for m in GEMINI_MODELS}

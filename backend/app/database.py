@@ -4,11 +4,25 @@ from collections.abc import Generator
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from .config import BACKUP_DIR, DATABASE_PATH
+from .config import (
+    BACKUP_DIR,
+    COURSES_DIR,
+    DATABASE_PATH,
+    SESSIONS_DIR,
+    SUBMISSIONS_DIR,
+    SYNC_EXPORT_DIR,
+)
 
-# Verzeichnisse für persistente Daten & Backups beim Start anlegen
-DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+# Alle persistenten Datenverzeichnisse unter /app/data beim Start sicherstellen
+for directory in (
+    DATABASE_PATH.parent,
+    BACKUP_DIR,
+    COURSES_DIR,
+    SESSIONS_DIR,
+    SUBMISSIONS_DIR,
+    SYNC_EXPORT_DIR,
+):
+    directory.mkdir(parents=True, exist_ok=True)
 
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{DATABASE_PATH.as_posix()}"
 
@@ -45,7 +59,8 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
-    # Modelle importieren, damit alle Tabellen bei Base.metadata registriert sind
     from . import models  # noqa: F401
+    from .migrations import run_schema_migrations
 
     Base.metadata.create_all(bind=engine)
+    run_schema_migrations(engine)

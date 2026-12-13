@@ -2,5 +2,7 @@ fastapi==0.115.12
 uvicorn[standard]==0.34.0
 sqlalchemy==2.0.39
 pydantic==2.10.6
-google-genai>=1.7.0,<2.0.0
+google-genai>=1.10.0,<2.0.0
 python-multipart==0.0.20
+httpx>=0.28.0,<1.0.0
+pypdf==5.3.1

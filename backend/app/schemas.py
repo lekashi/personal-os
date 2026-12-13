@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Literal
-from pydantic import BaseModel, Field, field_validator
 import re
+from datetime import datetime
+from typing import Any, Literal
+from pydantic import BaseModel, Field, field_validator
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -24,12 +24,17 @@ class SettingsResponse(BaseModel):
     gemini_key_source: Literal["database", "env", "none"] = "none"
     default_gemini_model: str = "gemini-3.5-flash-lite"
     gdrive_client_id: str = ""
+    gdrive_client_secret_configured: bool = False
     gdrive_folder_id: str = ""
+    gdrive_connected: bool = False
+    gdrive_user_email: str = ""
+    gdrive_token_expires_at: str | None = None
     ai_name: str = "Atlas"
     ai_voice: str = "Puck"
     sync_mode: Literal["auto", "manual"] = "auto"
     last_sync_at: str | None = None
     sync_status: str = "synced"
+    last_sync_summary: str = ""
     auto_backup_enabled: bool = True
     auto_backup_time: str = "03:00"
     last_backup_at: str | None = None
@@ -43,11 +48,13 @@ class SettingsUpdateRequest(BaseModel):
     clear_gemini_api_key: bool = False
     default_gemini_model: str | None = None
     gdrive_client_id: str | None = None
+    gdrive_client_secret: str | None = None
+    clear_gdrive_client_secret: bool = False
     gdrive_folder_id: str | None = None
     ai_name: str | None = None
     ai_voice: str | None = None
     sync_mode: Literal["auto", "manual"] | None = None
-    auto_backup_enabled: bool | None = None
+    auto_backup_enabled: bool = None = None
     auto_backup_time: str | None = None
 
     @field_validator("auto_backup_time")
@@ -56,6 +63,49 @@ class SettingsUpdateRequest(BaseModel):
         if v is not None and not TIME_RE.match(v):
             raise ValueError("Uhrzeit muss im Format HH:MM angegeben werden.")
         return v
+
+
+# ==============================================================================
+# Google Drive Sync Schemas
+# ==============================================================================
+class DriveTokenRegisterRequest(BaseModel):
+    access_token: str = Field(..., min_length=10)
+    expires_in: int = Field(default=3599, ge=60)
+    user_email: str | None = None
+
+
+class DriveAuthCodeExchangeRequest(BaseModel):
+    code: str = Field(..., min_length=4)
+    redirect_uri: str
+
+
+class DriveSyncReportOut(BaseModel):
+    ok: bool
+    connected: bool
+    folder_id: str = ""
+    folder_name: str = "PersonalOS_Sync"
+    uploaded: int = 0
+    downloaded: int = 0
+    imported_courses: int = 0
+    backed_up_db: bool = False
+    synced_files: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    synced_at: str
+
+
+class DriveStatusOut(BaseModel):
+    client_id_configured: bool
+    client_id: str = ""
+    client_secret_configured: bool = False
+    has_refresh_token: bool = False
+    connected: bool
+    user_email: str = ""
+    token_expires_at: str | None = None
+    target_folder_spec: str = ""
+    resolved_folder_id: str = ""
+    tracked_files_count: int = 0
+    last_sync_at: str | None = None
+    last_sync_summary: str = ""
 
 
 # ==============================================================================
@@ -199,8 +249,8 @@ class CalendarOccurrenceOut(BaseModel):
     id: str
     title: str
     description: str
-    date: str  # Konkretes Datum dieses Termins (Occurrence)
-    base_date: str  # Ursprüngliches Startdatum der Serie
+    date: str
+    base_date: str
     start_time: str
     end_time: str
     category: CalendarCategory
@@ -231,6 +281,225 @@ class ConflictItemOut(BaseModel):
 class ConflictCheckResponse(BaseModel):
     has_conflicts: bool
     conflicts: list[ConflictItemOut] = []
+
+
+# ==============================================================================
+# Studium Schemas (Kurse, Vorlesungen, Klausuren, Formeln, Quiz)
+# ==============================================================================
+class StudyCourseCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    short_code: str = ""
+    semester: str = ""
+    color: str = "indigo"
+
+
+class StudyCourseUpdateRequest(BaseModel):
+    name: str | None = None
+    short_code: str | None = None
+    semester: str | None = None
+    color: str | None = None
+    status_quo_page: int | None = None
+    master_summary: str | None = None
+
+
+class StudyCourseOut(BaseModel):
+    id: str
+    name: str
+    short_code: str
+    semester: str
+    color: str
+    script_filename: str | None = None
+    script_page_count: int = 0
+    status_quo_page: int = 0
+    master_summary: str = ""
+    session_count: int = 0
+    formula_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class LectureSessionOut(BaseModel):
+    id: str
+    course_id: str
+    title: str
+    session_date: str
+    audio_filename: str | None = None
+    session_pdf_filename: str | None = None
+    transcript: str = ""
+    notes: str = ""
+    ai_summary: str = ""
+    script_alignment: str = ""
+    covered_pages: str = ""
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class StudyExamCreateRequest(BaseModel):
+    course_id: str | None = None
+    subject: str = Field(..., min_length=1, max_length=255)
+    exam_date: str
+    exam_time: str = "09:00"
+    room: str = ""
+    target_grade: str = "1.7"
+    topics: str = ""
+    add_to_calendar: bool = True
+
+
+class StudyExamUpdateRequest(BaseModel):
+    course_id: str | None = None
+    subject: str | None = None
+    exam_date: str | None = None
+    exam_time: str | None = None
+    room: str | None = None
+    target_grade: str | None = None
+    topics: str | None = None
+    status: str | None = None
+
+
+class StudyExamOut(BaseModel):
+    id: str
+    course_id: str | None = None
+    subject: str
+    exam_date: str
+    exam_time: str
+    room: str
+    target_grade: str
+    topics: str
+    status: str
+    days_remaining: int
+    study_plan_md: str = ""
+    mock_exam_md: str = ""
+    created_at: datetime
+    updated_at: datetime
+
+
+class MockExamGenerateRequest(BaseModel):
+    scope: Literal["status_quo", "full_script"] = "full_script"
+    difficulty: Literal["standard", "challenging"] = "standard"
+
+
+class ExamSubmissionOut(BaseModel):
+    id: str
+    exam_id: str | None = None
+    course_id: str | None = None
+    title: str
+    filename: str
+    mime_type: str
+    task_context: str = ""
+    ai_correction_md: str = ""
+    score_estimate: str = ""
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class FormulaVariableItem(BaseModel):
+    symbol: str
+    meaning: str
+    unit: str = ""
+
+
+class FormulaCreateRequest(BaseModel):
+    course_id: str
+    title: str = Field(..., min_length=1)
+    latex: str = Field(..., min_length=1)
+    variables: list[FormulaVariableItem] = Field(default_factory=list)
+    category: str = "Allgemein"
+    exam_tip: str = ""
+    source_page: str = ""
+
+
+class FormulaItemOut(BaseModel):
+    id: str
+    course_id: str
+    course_name: str = ""
+    title: str
+    latex: str
+    variables: list[FormulaVariableItem] = Field(default_factory=list)
+    category: str
+    exam_tip: str
+    source_page: str
+    created_at: datetime
+
+
+class QuizGenerateRequest(BaseModel):
+    course_id: str
+    count: int = Field(default=6, ge=3, le=15)
+
+
+class QuizCardOut(BaseModel):
+    id: str
+    course_id: str | None = None
+    course_name: str = ""
+    topic: str
+    question: str
+    ideal_answer: str
+    hint: str
+    repetitions: int
+    interval_days: int
+    ease_factor: float
+    next_review_date: str
+    last_score: int | None = None
+    total_reviews: int
+
+
+class QuizAnswerEvaluateRequest(BaseModel):
+    user_answer: str = Field(..., min_length=1)
+
+
+class QuizReviewSubmitRequest(BaseModel):
+    quality: int = Field(..., ge=0, le=5)  # SM-2 Bewertung 0..5
+
+
+class DailyQuizStatsOut(BaseModel):
+    due_today_count: int
+    total_cards_count: int
+    reviewed_today_count: int
+    mastered_count: int
+    daily_three: list[QuizCardOut] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Briefing & Gedächtnis Schemas
+# ==============================================================================
+class DailyBriefingOut(BaseModel):
+    briefing_date: str
+    content_md: str
+    highlights: dict[str, Any] = Field(default_factory=dict)
+    model: str
+    updated_at: datetime
+
+
+class MemoryItemCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=255)
+    content: str = Field(..., min_length=1)
+    category: Literal["knowledge", "preference", "project", "study", "goal"] = "knowledge"
+    tags: str = ""
+    pinned: bool = False
+
+
+class MemoryItemUpdateRequest(BaseModel):
+    title: str | None = None
+    content: str | None = None
+    category: Literal["knowledge", "preference", "project", "study", "goal"] | None = None
+    tags: str | None = None
+    pinned: bool | None = None
+
+
+class MemoryItemOut(BaseModel):
+    id: str
+    title: str
+    content: str
+    category: str
+    tags: str
+    pinned: bool
+    source: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
 # ==============================================================================
@@ -271,10 +540,12 @@ class SystemStatusOut(BaseModel):
     server_time: str
     timezone: str
     gemini_configured: bool
+    gdrive_connected: bool = False
     api_usage: ApiUsageStatsOut
     sync_mode: Literal["auto", "manual"]
     sync_status: str
     last_sync_at: str | None = None
+    last_sync_summary: str = ""
     last_backup_at: str | None = None
     next_scheduled_backup: str
     upcoming_today: CalendarOccurrenceOut | None = None
