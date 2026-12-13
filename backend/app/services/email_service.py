@@ -4,7 +4,9 @@ import asyncio
 import email
 import imaplib
 import logging
+import re
 import smtplib
+import ssl
 from datetime import datetime, timezone
 from email.header import decode_header
 from email.message import EmailMessage
@@ -57,8 +59,38 @@ def _extract_plain_body(msg: email.message.Message) -> str:
 def get_gmail_credentials(db: Session) -> tuple[str, str]:
     raw = get_raw_settings_map(db)
     addr = raw.get("atlas_gmail_address", "").strip()
-    pw = raw.get("atlas_gmail_app_password", "").replace(" ", "").strip()
+    pw = re.sub(r"\s+", "", raw.get("atlas_gmail_app_password", ""))
     return addr, pw
+
+
+def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 20) -> smtplib.SMTP:
+    """
+    Baut eine Gmail-SMTP-Verbindung nach Standard auf:
+    1. Port 587 mit ehlo() -> starttls() -> ehlo() -> login()
+    2. Fallback: Port 465 direkt über SMTP_SSL -> ehlo() -> login()
+    """
+    ctx = ssl.create_default_context()
+    last_exc: Exception | None = None
+
+    try:
+        smtp = smtplib.SMTP("smtp.gmail.com", 587, timeout=timeout)
+        smtp.ehlo()
+        smtp.starttls(context=ctx)
+        smtp.ehlo()
+        smtp.login(addr, pw)
+        return smtp
+    except Exception as exc:
+        last_exc = exc
+
+    try:
+        smtp_ssl = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout, context=ctx)
+        smtp_ssl.ehlo()
+        smtp_ssl.login(addr, pw)
+        return smtp_ssl
+    except Exception as exc:
+        last_exc = exc
+
+    raise last_exc or RuntimeError("SMTP-Verbindung fehlgeschlagen.")
 
 
 def send_gmail_smtp(
@@ -92,19 +124,10 @@ def send_gmail_smtp(
     msg.set_content((body or "").strip())
 
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
-            smtp.login(addr, pw)
+        with _connect_gmail_smtp(addr, pw, timeout=20) as smtp:
             smtp.send_message(msg)
-    except Exception:
-        try:
-            with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as smtp:
-                smtp.ehlo()
-                smtp.starttls()
-                smtp.ehlo()
-                smtp.login(addr, pw)
-                smtp.send_message(msg)
-        except Exception as exc:
-            return {"ok": False, "error": f"SMTP-Versand fehlgeschlagen: {exc}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"SMTP-Versand fehlgeschlagen: {exc}"}
 
     return {
         "ok": True,
@@ -122,7 +145,7 @@ def test_gmail_connection(
 ) -> dict[str, Any]:
     stored_addr, stored_pw = get_gmail_credentials(db)
     addr = (override_addr or stored_addr).strip()
-    pw = (override_pw or stored_pw).replace(" ", "").strip()
+    pw = re.sub(r"\s+", "", override_pw or stored_pw)
 
     if not addr or not pw:
         return {
@@ -130,17 +153,18 @@ def test_gmail_connection(
             "message": "Bitte gib sowohl die Gmail-Adresse als auch das 16-stellige Google App-Passwort ein.",
         }
 
-    # 1. SMTP Login testen
+    # 1. SMTP Login testen (587 STARTTLS + 465 SSL Fallback)
     try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
-            smtp.login(addr, pw)
+        with _connect_gmail_smtp(addr, pw, timeout=15):
+            pass
     except Exception as exc:
         return {"ok": False, "message": f"SMTP-Anmeldung fehlgeschlagen: {exc}"}
 
     # 2. IMAP Login testen
     unseen_count = 0
     try:
-        with imaplib.IMAP4_SSL("imap.gmail.com", 993) as imap:
+        ctx = ssl.create_default_context()
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=ctx) as imap:
             imap.login(addr, pw)
             imap.select("INBOX")
             status, data = imap.search(None, "UNSEEN")
@@ -195,7 +219,8 @@ def poll_gmail_inbox_once(db: Session) -> list[EmailNotification]:
 
     created_items: list[EmailNotification] = []
     try:
-        with imaplib.IMAP4_SSL("imap.gmail.com", 993) as imap:
+        ctx = ssl.create_default_context()
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=ctx) as imap:
             imap.login(addr, pw)
             imap.select("INBOX")
             status, data = imap.uid("search", None, "UNSEEN")

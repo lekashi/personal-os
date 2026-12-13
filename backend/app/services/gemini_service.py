@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 import mimetypes
 from pathlib import Path
+import time
 from typing import Any
 
 from google import genai
@@ -314,41 +315,61 @@ def execute_calendar_tool(db: Session, name: str, args: dict[str, Any]) -> tuple
         query = str(args.get("query") or "").strip()
         if not query:
             return {"ok": False, "error": "Suchanfrage fehlt."}, False
+
+        cache_key = query.lower()
+        cached = _WEB_SEARCH_CACHE.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < _WEB_SEARCH_CACHE_TTL:
+            return cached[1], False
+
         api_key, _ = resolve_gemini_api_key(db)
         if not api_key:
             return {"ok": False, "error": "Kein Gemini API Key konfiguriert."}, False
+
         search_client = genai.Client(api_key=api_key)
         today_str = datetime.now(APP_TZ).strftime("%d.%m.%Y (%A), %H:%M Uhr (Europe/Berlin)")
         search_prompt = (
             f"Aktuelles Datum und Uhrzeit: {today_str}.\n"
             f"Recherchiere aktuell und faktenbasiert über Google Search: {query}"
         )
-        # Korrekte Grounding-Syntax tools=[{"google_search": {}}] mit Modell-Fallback
+
+        # Kontingentstarkes Standardmodell gemini-2.5-flash mit Fallback auf gemini-2.5-flash-lite & 3.5-flash-lite
         last_err = ""
-        for search_model in ("gemini-2.5-flash", "gemini-3.5-flash", DEFAULT_GEMINI_MODEL):
-            try:
-                sr = search_client.models.generate_content(
-                    model=search_model,
-                    contents=search_prompt,
-                    config={
-                        "tools": [{"google_search": {}}],
-                        "temperature": 0.2,
-                    },
-                )
-                txt = (sr.text or "").strip()
-                if txt:
-                    return {
-                        "ok": True,
-                        "model": search_model,
-                        "query": query,
-                        "summary": txt,
-                    }, False
-            except Exception as exc:
-                last_err = str(exc)
-                continue
+        search_candidates = (
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+        )
+        for search_model in search_candidates:
+            for attempt in range(2):
+                try:
+                    sr = search_client.models.generate_content(
+                        model=search_model,
+                        contents=search_prompt,
+                        config={
+                            "tools": [{"google_search": {}}],
+                            "temperature": 0.2,
+                        },
+                    )
+                    txt = (sr.text or "").strip()
+                    if txt:
+                        res_obj = {
+                            "ok": True,
+                            "model": search_model,
+                            "query": query,
+                            "summary": txt,
+                        }
+                        _WEB_SEARCH_CACHE[cache_key] = (time.monotonic(), res_obj)
+                        return res_obj, False
+                except Exception as exc:
+                    last_err = str(exc)
+                    if _is_rate_limit_error(exc) and attempt == 0:
+                        time.sleep(0.9)
+                        continue
+                    break
+
         return {
             "ok": False,
-            "error": f"Live-Websuche derzeit nicht verfügbar ({last_err}).",
+            "error": f"Live-Websuche vorübergehend ausgelastet ({last_err}).",
         }, False
 
     if name == "send_email":
@@ -433,6 +454,15 @@ def _extract_usage_tokens(usage_metadata: Any, prompt_fallback_chars: int, reply
     if out_tok <= 0 and reply_text:
         out_tok = max(1, len(reply_text) // 4)
     return in_tok, out_tok
+
+
+_WEB_SEARCH_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_WEB_SEARCH_CACHE_TTL = 45.0
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    lower = str(exc).lower()
+    return "429" in lower or "resource_exhausted" in lower or "quota" in lower
 
 
 TEXT_ATTACHMENT_EXTENSIONS = {

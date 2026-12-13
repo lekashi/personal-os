@@ -107,7 +107,7 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const micActiveRef = useRef<boolean>(false);
   const mutedRef = useRef<boolean>(false);
   const statusRef = useRef<VoiceStatus>("ready");
-  const autoStartAttemptedRef = useRef<boolean>(false);
+  const prevTabRef = useRef<string | null>(null);
   const announcedEmailIdsRef = useRef<Set<string>>(new Set());
   const turnsRef = useRef<VoiceTurnLog[]>([]);
 
@@ -738,18 +738,29 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [bumpCalendarRefresh, refreshStatus, speakGermanReply, startHandsFreeListenCycle]
   );
 
-  // 1. Auto-Start des Mikrofons beim Laden der Home-Ansicht
+  // 1. Mikrofon bei JEDEM Aufruf / Rückkehr auf Home automatisch aktivieren
   useEffect(() => {
-    if (activeTab !== "home" || autoStartAttemptedRef.current) return;
-    autoStartAttemptedRef.current = true;
+    const prevTab = prevTabRef.current;
+    prevTabRef.current = activeTab;
+    if (activeTab !== "home") return;
+    if (prevTab === "home") return;
+
     const sec = checkMicrophoneSecureContext();
     if (!sec.ok) return;
 
-    micActiveRef.current = true;
-    setMicActive(true);
-    setIsMuted(false);
-    mutedRef.current = false;
-    void startHandsFreeListenCycle();
+    if (!micActiveRef.current) {
+      micActiveRef.current = true;
+      setMicActive(true);
+      setIsMuted(false);
+      mutedRef.current = false;
+      void startHandsFreeListenCycle();
+    } else if (mutedRef.current) {
+      setIsMuted(false);
+      mutedRef.current = false;
+      if (statusRef.current === "ready") {
+        void startHandsFreeListenCycle();
+      }
+    }
   }, [activeTab, startHandsFreeListenCycle]);
 
   // 2. Proaktive Sprachansage neuer E-Mails im laufenden Voice-Gespräch
