@@ -1,7 +1,9 @@
 import React from "react";
 import { AppProvider, useApp } from "./context/AppContext";
+import { VoiceProvider } from "./context/VoiceContext";
 import { BottomStatusBar } from "./components/layout/BottomStatusBar";
 import { BrightnessLayer } from "./components/layout/BrightnessLayer";
+import { MiniVoiceBar } from "./components/layout/MiniVoiceBar";
 import { ReminderWatcher } from "./components/layout/ReminderWatcher";
 import { Sidebar } from "./components/layout/Sidebar";
 import { TopBar } from "./components/layout/TopBar";
@@ -49,7 +51,8 @@ const MasterShell: React.FC = () => {
           <main className="min-w-0 flex-1 overflow-hidden">{renderActiveContent()}</main>
         </div>
 
-        {/* 4. Untere permanente Status-Leiste */}
+        {/* 4. Untere permanente Status-Leiste + Persistente Mini-Voice-Leiste */}
+        <MiniVoiceBar />
         <BottomStatusBar />
         <ReminderWatcher />
       </div>
@@ -60,7 +63,9 @@ const MasterShell: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <AppProvider>
-      <MasterShell />
+      <VoiceProvider>
+        <MasterShell />
+      </VoiceProvider>
     </AppProvider>
   );
 };

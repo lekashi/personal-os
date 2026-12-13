@@ -11,6 +11,7 @@ COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("calendar_events", "notified", "BOOLEAN NOT NULL DEFAULT 0"),
     ("study_courses", "script_extracted_text", "TEXT NOT NULL DEFAULT ''"),
     ("study_courses", "drive_file_id", "VARCHAR(128)"),
+    ("study_courses", "drive_folder_id", "VARCHAR(128)"),
     ("lecture_sessions", "session_pdf_filename", "VARCHAR(255)"),
     ("lecture_sessions", "session_pdf_path", "TEXT"),
     ("lecture_sessions", "notes", "TEXT NOT NULL DEFAULT ''"),

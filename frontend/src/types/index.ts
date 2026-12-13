@@ -204,6 +204,7 @@ export interface StudyCourse {
   script_page_count: number;
   status_quo_page: number;
   master_summary: string;
+  drive_folder_id?: string | null;
   session_count: number;
   formula_count: number;
   created_at: string;

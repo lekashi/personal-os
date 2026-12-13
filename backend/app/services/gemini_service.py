@@ -17,8 +17,18 @@ from ..database import SessionLocal
 from ..models import ApiUsage, CalendarEvent
 from ..schemas import ApiUsageStatsOut, ChatAttachmentIn, ChatHistoryTurn, StorageMode
 from .calendar_service import list_occurrences_in_range
+from .drive_service import (
+    drive_create_file_sync,
+    drive_read_file_sync,
+    drive_search_files_sync,
+)
 from .memory_service import get_memory_context
-from .settings_service import get_raw_settings_map, resolve_gemini_api_key, touch_auto_sync
+from .settings_service import (
+    get_raw_settings_map,
+    is_gdrive_token_active,
+    resolve_gemini_api_key,
+    touch_auto_sync,
+)
 
 
 class GeminiServiceError(Exception):
@@ -29,16 +39,23 @@ class GeminiServiceError(Exception):
         self.code = code
 
 
-def build_default_system_instruction(ai_name: str) -> str:
+def build_default_system_instruction(ai_name: str, drive_connected: bool = False) -> str:
     now_local = datetime.now(APP_TZ)
     weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
     wd = weekdays[now_local.weekday()]
+    drive_hint = (
+        "GOOGLE DRIVE: VERBUNDEN. Du hast vollen Zugriff über `search_google_drive`, `read_google_drive_file` und `create_google_drive_file` (z. B. in `PersonalOS_Sync` oder `Uni`)."
+        if drive_connected
+        else "GOOGLE DRIVE: Aktuell nicht verbunden."
+    )
     return (
         f"Du bist {ai_name}, der intelligente Assistent im persönlichen ‚Personal OS‘ des Nutzers. "
-        f"Aktuelle lokale Systemzeit: {wd}, {now_local.strftime('%Y-%m-%d')} ({now_local.strftime('%d.%m.%Y')}), "
+        f"Aktuelle lokale Systemzeit & Datum: {wd}, {now_local.strftime('%Y-%m-%d')} ({now_local.strftime('%d.%m.%Y')}), "
         f"{now_local.strftime('%H:%M')} Uhr. "
         "Antworte präzise, strukturiert, hilfreich und standardmäßig auf Deutsch (sofern nicht anders gewünscht). "
         "Nutze übersichtliches Markdown für Code, Listen und Hervorhebungen. "
+        "LIVE-INTERNET: Nutze das Tool `web_search` (Google Search Grounding) für aktuelle Nachrichten, heutige Ereignisse, Wetter oder Fakten aus dem Internet. "
+        f"{drive_hint} "
         "WICHTIGE KALENDER-REGEL: Du hast direkten Datenbank-Zugriff über die Tools `create_calendar_event` und `list_calendar_events`. "
         "Wenn der Nutzer dich bittet, einen Termin oder eine Erinnerung einzutragen, MUSST du das Tool `create_calendar_event` "
         "tatsächlich aufrufen (inkl. `reminder_minutes`, wenn eine Erinnerung gewünscht ist). "
@@ -94,6 +111,76 @@ def build_calendar_tools() -> list[types.Tool]:
                             "end_date": types.Schema(type=types.Type.STRING, description="YYYY-MM-DD"),
                         },
                         required=["start_date", "end_date"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="web_search",
+                    description=(
+                        "Führt eine Live-Google-Suche (Google Search Grounding) im Internet aus, "
+                        "um aktuelle Nachrichten, heutige Ereignisse, Wetter oder Fakten abzurufen."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "query": types.Schema(
+                                type=types.Type.STRING,
+                                description="Präzise Suchanfrage auf Deutsch oder Englisch",
+                            ),
+                        },
+                        required=["query"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="search_google_drive",
+                    description="Sucht Dateien und Ordner im verbundenen Google Drive des Nutzers.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "query": types.Schema(
+                                type=types.Type.STRING,
+                                description="Suchbegriff im Dateinamen (leer lassen um aktuelle Dateien aufzulisten)",
+                            ),
+                            "folder_name": types.Schema(
+                                type=types.Type.STRING,
+                                description="Optionaler Ordnername wie 'PersonalOS_Sync' oder 'Uni'",
+                            ),
+                        },
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="read_google_drive_file",
+                    description="Liest den Textinhalt einer Datei (Dokument, Markdown, Text, PDF) aus Google Drive aus.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "file_id_or_name": types.Schema(
+                                type=types.Type.STRING,
+                                description="Datei-ID oder Dateiname in Google Drive",
+                            ),
+                        },
+                        required=["file_id_or_name"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="create_google_drive_file",
+                    description="Erstellt und speichert eine neue Datei (z. B. Notiz, Markdown, Text, Zusammenfassung) direkt in Google Drive.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "filename": types.Schema(
+                                type=types.Type.STRING,
+                                description="Dateiname inkl. Endung (z. B. 'Notiz.md' oder 'Zusammenfassung.txt')",
+                            ),
+                            "content": types.Schema(
+                                type=types.Type.STRING,
+                                description="Vollständiger Textinhalt der Datei",
+                            ),
+                            "folder_name": types.Schema(
+                                type=types.Type.STRING,
+                                description="Zielordner (Standard: 'PersonalOS_Sync', oder z. B. 'Uni' oder 'Uni/Thermodynamik')",
+                            ),
+                        },
+                        required=["filename", "content"],
                     ),
                 ),
             ]
@@ -184,6 +271,52 @@ def execute_calendar_tool(db: Session, name: str, args: dict[str, Any]) -> tuple
                     for o in occs[:30]
                 ],
             },
+            False,
+        )
+
+    if name == "web_search":
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"ok": False, "error": "Suchanfrage fehlt."}, False
+        api_key, _ = resolve_gemini_api_key(db)
+        if not api_key:
+            return {"ok": False, "error": "Kein Gemini API Key konfiguriert."}, False
+        try:
+            search_client = genai.Client(api_key=api_key)
+            today_str = datetime.now(APP_TZ).strftime("%d.%m.%Y")
+            sr = search_client.models.generate_content(
+                model=DEFAULT_GEMINI_MODEL,
+                contents=f"Heutiges Datum: {today_str}. Recherchiere aktuell im Web: {query}",
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.2,
+                ),
+            )
+            return {"ok": True, "query": query, "summary": (sr.text or "").strip()}, False
+        except Exception as exc:
+            return {"ok": False, "error": f"Google-Suche fehlgeschlagen: {exc}"}, False
+
+    if name == "search_google_drive":
+        return (
+            drive_search_files_sync(
+                db,
+                query=str(args.get("query") or ""),
+                folder_name=str(args.get("folder_name") or ""),
+            ),
+            False,
+        )
+
+    if name == "read_google_drive_file":
+        return drive_read_file_sync(db, str(args.get("file_id_or_name") or "")), False
+
+    if name == "create_google_drive_file":
+        return (
+            drive_create_file_sync(
+                db,
+                filename=str(args.get("filename") or "Atlas_Notiz.md"),
+                content=str(args.get("content") or ""),
+                folder_name=str(args.get("folder_name") or "PersonalOS_Sync"),
+            ),
             False,
         )
 
@@ -316,7 +449,10 @@ def get_client_and_system_prompt(
         )
     raw_settings = get_raw_settings_map(db)
     ai_name = raw_settings.get("ai_name") or "Atlas"
-    sys_instruction = (custom_system_prompt or "").strip() or build_default_system_instruction(ai_name)
+    drive_ok = is_gdrive_token_active(raw_settings)
+    sys_instruction = (custom_system_prompt or "").strip() or build_default_system_instruction(
+        ai_name, drive_connected=drive_ok
+    )
     if include_memory:
         mem_block = get_memory_context(db)
         if mem_block:

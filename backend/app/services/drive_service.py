@@ -704,6 +704,318 @@ def trigger_background_drive_sync() -> None:
         _auto_sync_wake_event.set()
 
 
+# ==============================================================================
+# AUTO-ORDNER FÜR STUDIENFÄCHER (Uni/<Fachname>) & AGENT-DRIVE-TOOLS
+# ==============================================================================
+async def ensure_uni_course_folder(db: Session, course_name: str) -> str | None:
+    """Legt im Google-Drive-Hauptordner ‚Uni‘ automatisch einen Unterordner für das Fach an."""
+    raw = get_raw_settings_map(db)
+    if not is_gdrive_token_active(raw):
+        return None
+    try:
+        token = await get_valid_access_token(db)
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            uni_id, _ = await _find_or_create_folder(client, headers, "Uni")
+            course_folder_id, _ = await _find_or_create_folder(
+                client, headers, course_name.strip(), parent_id=uni_id
+            )
+            return course_folder_id
+    except Exception as exc:
+        logger.warning("Konnte Google-Drive-Ordner Uni/%s nicht anlegen: %s", course_name, exc)
+        return None
+
+
+async def upload_file_to_drive_folder(
+    db: Session,
+    local_path: Path,
+    folder_id: str,
+    drive_filename: str | None = None,
+) -> str | None:
+    raw = get_raw_settings_map(db)
+    if not folder_id or not is_gdrive_token_active(raw):
+        return None
+    try:
+        token = await get_valid_access_token(db)
+        headers = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            meta = await _upload_or_update_drive_file(
+                client,
+                headers,
+                local_path,
+                parent_folder_id=folder_id,
+                drive_filename=drive_filename or local_path.name,
+            )
+            return str(meta.get("id") or "")
+    except Exception as exc:
+        logger.warning("Direkt-Upload in Drive-Ordner %s fehlgeschlagen: %s", folder_id, exc)
+        return None
+
+
+def _get_sync_access_token(db: Session) -> str | None:
+    raw = get_raw_settings_map(db)
+    if not is_gdrive_token_active(raw):
+        return None
+    token = raw.get("gdrive_access_token", "").strip()
+    if token:
+        return token
+    refresh_tok = raw.get("gdrive_refresh_token", "").strip()
+    client_id = raw.get("gdrive_client_id", "").strip()
+    client_secret = raw.get("gdrive_client_secret", "").strip()
+    if refresh_tok and client_id and client_secret:
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(
+                    GOOGLE_TOKEN_URL,
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_tok,
+                        "grant_type": "refresh_token",
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    new_tok = str(data["access_token"])
+                    exp = datetime.now(timezone.utc) + timedelta(
+                        seconds=max(60, int(data.get("expires_in", 3599)) - 30)
+                    )
+                    set_setting(db, "gdrive_access_token", new_tok, commit=False)
+                    set_setting(db, "gdrive_token_expires_at", exp.isoformat(), commit=True)
+                    return new_tok
+        except Exception:
+            pass
+    return None
+
+
+def _find_or_create_folder_sync(
+    client: httpx.Client,
+    headers: dict[str, str],
+    folder_name: str,
+    parent_id: str | None = None,
+) -> tuple[str, str]:
+    safe_name = folder_name.replace("'", "\\'")
+    q_parts = [
+        "mimeType = 'application/vnd.google-apps.folder'",
+        f"name = '{safe_name}'",
+        "trashed = false",
+    ]
+    if parent_id:
+        q_parts.append(f"'{parent_id}' in parents")
+
+    resp = client.get(
+        f"{DRIVE_API_BASE}/files",
+        params={"q": " and ".join(q_parts), "fields": "files(id,name)", "pageSize": 5},
+        headers=headers,
+    )
+    if resp.status_code == 200:
+        files = resp.json().get("files", [])
+        if files:
+            return str(files[0]["id"]), str(files[0]["name"])
+
+    metadata: dict[str, Any] = {
+        "name": folder_name,
+        "mimeType": "application/vnd.google-apps.folder",
+    }
+    if parent_id:
+        metadata["parents"] = [parent_id]
+
+    create_resp = client.post(
+        f"{DRIVE_API_BASE}/files",
+        params={"fields": "id,name"},
+        headers={**headers, "Content-Type": "application/json"},
+        json=metadata,
+    )
+    if create_resp.status_code not in (200, 201):
+        raise DriveServiceError(f"Ordner ‚{folder_name}‘ konnte nicht erstellt werden.")
+    created = create_resp.json()
+    return str(created["id"]), str(created["name"])
+
+
+def drive_search_files_sync(
+    db: Session,
+    query: str = "",
+    folder_name: str = "",
+) -> dict[str, Any]:
+    token = _get_sync_access_token(db)
+    if not token:
+        return {
+            "ok": False,
+            "error": "Google Drive ist aktuell nicht verbunden. Bitte unter Einstellungen → Google Drive Sync verbinden.",
+        }
+    headers = {"Authorization": f"Bearer {token}"}
+    q_parts = ["trashed = false"]
+    clean_q = query.strip().replace("'", "\\'")
+    if clean_q:
+        q_parts.append(f"name contains '{clean_q}'")
+
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            if folder_name.strip():
+                fid, _ = _find_or_create_folder_sync(client, headers, folder_name.strip())
+                q_parts.append(f"'{fid}' in parents")
+
+            resp = client.get(
+                f"{DRIVE_API_BASE}/files",
+                params={
+                    "q": " and ".join(q_parts),
+                    "fields": "files(id,name,mimeType,modifiedTime,webViewLink)",
+                    "pageSize": 25,
+                    "orderBy": "modifiedTime desc",
+                },
+                headers=headers,
+            )
+            if resp.status_code != 200:
+                return {"ok": False, "error": f"Google Drive Suche fehlgeschlagen ({resp.status_code})."}
+            files = resp.json().get("files", [])
+            return {
+                "ok": True,
+                "count": len(files),
+                "files": [
+                    {
+                        "id": f.get("id"),
+                        "name": f.get("name"),
+                        "mimeType": f.get("mimeType"),
+                        "modifiedTime": f.get("modifiedTime"),
+                        "webViewLink": f.get("webViewLink", ""),
+                    }
+                    for f in files
+                ],
+            }
+    except Exception as exc:
+        return {"ok": False, "error": f"Drive-Fehler: {exc}"}
+
+
+def drive_read_file_sync(db: Session, file_id_or_name: str) -> dict[str, Any]:
+    token = _get_sync_access_token(db)
+    if not token:
+        return {"ok": False, "error": "Google Drive ist aktuell nicht verbunden."}
+    headers = {"Authorization": f"Bearer {token}"}
+    target = file_id_or_name.strip()
+    if not target:
+        return {"ok": False, "error": "Dateiname oder Datei-ID fehlt."}
+
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            file_meta: dict[str, Any] | None = None
+            if len(target) >= 18 and " " not in target and "." not in target:
+                r = client.get(
+                    f"{DRIVE_API_BASE}/files/{target}",
+                    params={"fields": "id,name,mimeType"},
+                    headers=headers,
+                )
+                if r.status_code == 200:
+                    file_meta = r.json()
+
+            if file_meta is None:
+                safe_name = target.replace("'", "\\'")
+                sr = client.get(
+                    f"{DRIVE_API_BASE}/files",
+                    params={
+                        "q": f"name contains '{safe_name}' and trashed = false",
+                        "fields": "files(id,name,mimeType)",
+                        "pageSize": 5,
+                    },
+                    headers=headers,
+                )
+                if sr.status_code == 200 and sr.json().get("files"):
+                    file_meta = sr.json()["files"][0]
+
+            if file_meta is None:
+                return {"ok": False, "error": f"Datei ‚{target}‘ wurde in Google Drive nicht gefunden."}
+
+            fid = str(file_meta["id"])
+            fname = str(file_meta.get("name") or target)
+            mime = str(file_meta.get("mimeType") or "")
+
+            if mime == "application/vnd.google-apps.document":
+                dl = client.get(
+                    f"{DRIVE_API_BASE}/files/{fid}/export",
+                    params={"mimeType": "text/plain"},
+                    headers=headers,
+                )
+                text_out = dl.text[:30_000] if dl.status_code == 200 else ""
+            else:
+                dl = client.get(
+                    f"{DRIVE_API_BASE}/files/{fid}",
+                    params={"alt": "media"},
+                    headers=headers,
+                )
+                if dl.status_code != 200:
+                    return {"ok": False, "error": f"Datei ‚{fname}‘ konnte nicht gelesen werden."}
+                if mime == "application/pdf" or fname.lower().endswith(".pdf"):
+                    tmp_pdf = SYNC_EXPORT_DIR / f"_tmp_read_{fid[:8]}.pdf"
+                    tmp_pdf.write_bytes(dl.content)
+                    text_out, _ = _extract_pdf_text_and_pages(tmp_pdf)
+                    tmp_pdf.unlink(missing_ok=True)
+                    text_out = text_out[:30_000]
+                else:
+                    text_out = dl.content.decode("utf-8", errors="replace")[:30_000]
+
+            return {"ok": True, "id": fid, "name": fname, "content": text_out}
+    except Exception as exc:
+        return {"ok": False, "error": f"Fehler beim Lesen aus Google Drive: {exc}"}
+
+
+def drive_create_file_sync(
+    db: Session,
+    filename: str,
+    content: str,
+    folder_name: str = "PersonalOS_Sync",
+) -> dict[str, Any]:
+    token = _get_sync_access_token(db)
+    if not token:
+        return {"ok": False, "error": "Google Drive ist aktuell nicht verbunden."}
+    headers = {"Authorization": f"Bearer {token}"}
+    clean_name = filename.strip() or "Atlas_Notiz.md"
+    target_folder = (folder_name or "").strip() or "PersonalOS_Sync"
+
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            # Unterstützt auch Pfade wie "Uni/Thermodynamik"
+            parent_id: str | None = None
+            for segment in [s.strip() for s in target_folder.split("/") if s.strip()]:
+                parent_id, _ = _find_or_create_folder_sync(
+                    client, headers, segment, parent_id=parent_id
+                )
+
+            guessed_mime, _ = mimetypes.guess_type(clean_name)
+            mime_type = guessed_mime or "text/markdown"
+            boundary = "===PersonalOSAgentDriveBoundary==="
+            meta_dict: dict[str, Any] = {"name": clean_name}
+            if parent_id:
+                meta_dict["parents"] = [parent_id]
+
+            body = (
+                f"--{boundary}\r\n"
+                "Content-Type: application/json; charset=UTF-8\r\n\r\n"
+                f"{json.dumps(meta_dict, ensure_ascii=False)}\r\n"
+                f"--{boundary}\r\n"
+                f"Content-Type: {mime_type}; charset=UTF-8\r\n\r\n"
+                f"{content}\r\n"
+                f"--{boundary}--\r\n"
+            ).encode("utf-8")
+
+            resp = client.post(
+                f"{DRIVE_UPLOAD_BASE}/files",
+                params={"uploadType": "multipart", "fields": "id,name,webViewLink"},
+                headers={**headers, "Content-Type": f"multipart/related; boundary={boundary}"},
+                content=body,
+            )
+            if resp.status_code not in (200, 201):
+                return {"ok": False, "error": f"Erstellen in Drive fehlgeschlagen ({resp.status_code})."}
+            created = resp.json()
+            return {
+                "ok": True,
+                "id": created.get("id"),
+                "name": created.get("name"),
+                "folder": target_folder,
+                "webViewLink": created.get("webViewLink", ""),
+            }
+    except Exception as exc:
+        return {"ok": False, "error": f"Drive-Upload-Fehler: {exc}"}
+
+
 async def auto_drive_sync_scheduler(stop_event: asyncio.Event) -> None:
     """
     Hintergrund-Worker für Echtzeit-/Auto-Synchronisation mit Google Drive:

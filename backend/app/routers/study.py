@@ -39,6 +39,7 @@ from ..schemas import (
     StudyExamOut,
     StudyExamUpdateRequest,
 )
+from ..services.drive_service import ensure_uni_course_folder, upload_file_to_drive_folder
 from ..services.gemini_service import GeminiServiceError
 from ..services.settings_service import touch_auto_sync
 from ..services.study_service import (
@@ -77,7 +78,7 @@ def list_courses(db: Session = Depends(get_db)) -> list[StudyCourseOut]:
 
 
 @router.post("/courses", response_model=StudyCourseOut)
-def create_course(
+async def create_course(
     payload: StudyCourseCreateRequest,
     db: Session = Depends(get_db),
 ) -> StudyCourseOut:
@@ -90,6 +91,14 @@ def create_course(
     db.add(course)
     db.commit()
     db.refresh(course)
+
+    # Automatisch Unterordner Uni/<Fachname> in Google Drive anlegen (falls Drive verbunden)
+    drive_fid = await ensure_uni_course_folder(db, course.name)
+    if drive_fid:
+        course.drive_folder_id = drive_fid
+        db.commit()
+        db.refresh(course)
+
     touch_auto_sync(db)
     return build_course_out(db, course)
 
@@ -118,6 +127,8 @@ def update_course(
     course.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(course)
+    if course.drive_folder_id:
+        await upload_file_to_drive_folder(db, dest_path, course.drive_folder_id, orig_name)
     touch_auto_sync(db)
     return build_course_out(db, course)
 
@@ -161,6 +172,8 @@ async def upload_course_script(
     course.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(course)
+    if course.drive_folder_id:
+        await upload_file_to_drive_folder(db, dest_path, course.drive_folder_id, orig_name)
     touch_auto_sync(db)
     return build_course_out(db, course)
 

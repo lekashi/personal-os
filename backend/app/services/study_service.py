@@ -157,6 +157,7 @@ def build_course_out(db: Session, course: StudyCourse) -> StudyCourseOut:
         script_page_count=course.script_page_count,
         status_quo_page=course.status_quo_page,
         master_summary=course.master_summary,
+        drive_folder_id=course.drive_folder_id,
         session_count=session_count,
         formula_count=formula_count,
         created_at=course.created_at,

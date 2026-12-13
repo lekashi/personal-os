@@ -8,7 +8,7 @@ from ..config import APP_TZ
 from ..models import LectureSession, MemoryItem, QuizCard, StudyCourse, StudyExam
 from .calendar_service import list_occurrences_in_range
 from .memory_service import get_memory_context
-from .settings_service import get_raw_settings_map
+from .settings_service import get_raw_settings_map, is_gdrive_token_active
 
 
 def collect_personal_os_highlights(db: Session) -> dict[str, Any]:
@@ -136,9 +136,21 @@ def format_context_prompt_block(db: Session) -> str:
     ai_name = raw.get("ai_name") or "Atlas"
     h = collect_personal_os_highlights(db)
 
+    drive_ok = is_gdrive_token_active(raw)
+    drive_email = raw.get("gdrive_user_email", "")
+    drive_folder = raw.get("gdrive_folder_id", "") or "PersonalOS_Sync"
+    drive_status_line = (
+        f"GOOGLE DRIVE STATUS: VERBUNDEN ({drive_email or 'OAuth aktiv'}, Zielordner: {drive_folder}, Uni-Ordner: Uni). "
+        "Du kannst Dateien über `search_google_drive`, `read_google_drive_file` und `create_google_drive_file` direkt suchen, lesen und erstellen!"
+        if drive_ok
+        else "GOOGLE DRIVE STATUS: Aktuell nicht verbunden."
+    )
+
     lines = [
         f"SYSTEM-IDENTITÄT: Du bist {ai_name}, der persönliche KI-Assistent im ‚Personal OS‘ des Nutzers.",
-        f"AKTUELLE ZEIT: {h['weekday_de']}, {h['date_iso']}, {h['time_hm']} Uhr.",
+        f"AKTUELLE SYSTEMZEIT & DATUM: {h['weekday_de']}, {h['date_iso']}, {h['time_hm']} Uhr.",
+        drive_status_line,
+        "INTERNET-SUCHE: Für aktuelle Nachrichten, Wetter, Ereignisse oder Live-Infos nutze das Tool `web_search` (Google Search Grounding).",
         "",
         "=== HEUTIGE TERMINE & VORLESUNGEN (Externer/Sync-Kalender) ===",
     ]

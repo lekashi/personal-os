@@ -138,6 +138,7 @@ class StudyCourse(Base):
     status_quo_page: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     master_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     drive_file_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    drive_folder_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now

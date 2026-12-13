@@ -2,14 +2,18 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   BookOpen,
   Calendar,
+  Check,
   CheckCircle2,
   Clock,
+  Cloud,
+  Edit3,
   FileText,
   GraduationCap,
   HelpCircle,
   Layers,
   Loader2,
   Mic,
+  MoreVertical,
   Plus,
   RefreshCw,
   Search,
@@ -17,6 +21,7 @@ import {
   Square,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { ApiError, api } from "../../services/api";
@@ -60,11 +65,16 @@ export const StudyTab: React.FC = () => {
   const [banner, setBanner] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string>("");
 
-  // Kurs anlegen Formular
+  // Kurs anlegen & bearbeiten/löschen (⋮-Menü)
   const [newCourseName, setNewCourseName] = useState<string>("");
   const [newCourseSemester, setNewCourseSemester] = useState<string>("");
+  const [courseMenuOpen, setCourseMenuOpen] = useState<boolean>(false);
+  const [editingCourse, setEditingCourse] = useState<boolean>(false);
+  const [editCourseName, setEditCourseName] = useState<string>("");
+  const [editCourseSemester, setEditCourseSemester] = useState<string>("");
 
   // Vorlesung aufnehmen / hochladen State
+  const [sessionCourseId, setSessionCourseId] = useState<string>("");
   const [sessionTitle, setSessionTitle] = useState<string>("");
   const [sessionTranscript, setSessionTranscript] = useState<string>("");
   const [sessionNotes, setSessionNotes] = useState<string>("");
@@ -151,6 +161,7 @@ export const StudyTab: React.FC = () => {
       setSessions([]);
       return;
     }
+    setSessionCourseId(selectedCourseId);
     api
       .listCourseSessions(selectedCourseId)
       .then((list) => setSessions(list))
@@ -181,9 +192,52 @@ export const StudyTab: React.FC = () => {
       setNewCourseSemester("");
       await loadAllStudyData();
       setSelectedCourseId(created.id);
-      notify("ok", `Kurs „${created.name}“ angelegt.`);
+      notify(
+        "ok",
+        `Kurs „${created.name}“ angelegt${
+          created.drive_folder_id ? " & Google-Drive-Ordner Uni/" + created.name + " erstellt" : ""
+        }.`
+      );
     } catch (err) {
       notify("err", err instanceof ApiError ? err.message : "Kurs konnte nicht angelegt werden.");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRenameCourse = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCourse || !editCourseName.trim()) return;
+    setBusyAction("rename-course");
+    try {
+      await api.updateCourse(activeCourse.id, {
+        name: editCourseName.trim(),
+        semester: editCourseSemester.trim(),
+      });
+      setEditingCourse(false);
+      await loadAllStudyData();
+      notify("ok", `Fach in „${editCourseName.trim()}“ umbenannt.`);
+    } catch (err) {
+      notify("err", err instanceof ApiError ? err.message : "Umbenennen fehlgeschlagen.");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleDeleteActiveCourse = async () => {
+    if (!activeCourse) return;
+    if (!window.confirm(`Fach „${activeCourse.name}“ inklusive aller Vorlesungen wirklich löschen?`)) {
+      return;
+    }
+    setCourseMenuOpen(false);
+    setBusyAction("delete-course");
+    try {
+      await api.deleteCourse(activeCourse.id);
+      setSelectedCourseId("");
+      await loadAllStudyData();
+      notify("ok", `Fach „${activeCourse.name}“ gelöscht.`);
+    } catch (err) {
+      notify("err", err instanceof ApiError ? err.message : "Löschen fehlgeschlagen.");
     } finally {
       setBusyAction("");
     }
@@ -272,7 +326,8 @@ export const StudyTab: React.FC = () => {
 
   const handleSubmitLectureSession = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeCourse) return;
+    const targetCourseId = sessionCourseId || activeCourse?.id || "";
+    if (!targetCourseId) return;
     const audioPayload = sessionAudioFile || recordedBlob;
     if (!audioPayload && !sessionPdfFile && !sessionTranscript.trim() && !sessionNotes.trim()) {
       notify(
@@ -284,7 +339,7 @@ export const StudyTab: React.FC = () => {
 
     setBusyAction("analyze-session");
     try {
-      await api.createCourseSession(activeCourse.id, {
+      await api.createCourseSession(targetCourseId, {
         title:
           sessionTitle.trim() ||
           `Vorlesung vom ${new Date().toLocaleDateString("de-DE")}`,
@@ -300,8 +355,9 @@ export const StudyTab: React.FC = () => {
       setSessionAudioFile(null);
       setSessionPdfFile(null);
       setRecordedBlob(null);
+      setSelectedCourseId(targetCourseId);
       const [updatedSessions] = await Promise.all([
-        api.listCourseSessions(activeCourse.id),
+        api.listCourseSessions(targetCourseId),
         loadAllStudyData(),
         refreshStatus(),
       ]);
@@ -553,12 +609,16 @@ export const StudyTab: React.FC = () => {
           </button>
         </div>
 
-        {/* Aktiver Studienkurs */}
-        <div className="flex items-center gap-2">
+        {/* Aktiver Studienkurs + Drei-Punkte-Menü (⋮) zum Bearbeiten & Löschen */}
+        <div className="relative flex items-center gap-2">
           <GraduationCap className="hidden h-4 w-4 text-indigo-500 sm:inline" />
           <select
             value={selectedCourseId}
-            onChange={(e) => setSelectedCourseId(e.target.value)}
+            onChange={(e) => {
+              setSelectedCourseId(e.target.value);
+              setCourseMenuOpen(false);
+              setEditingCourse(false);
+            }}
             className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
           >
             {courses.length === 0 ? (
@@ -566,11 +626,51 @@ export const StudyTab: React.FC = () => {
             ) : (
               courses.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.name} {c.script_page_count ? `(S. ${c.status_quo_page}/${c.script_page_count})` : ""}
+                  {c.name}{" "}
+                  {c.script_page_count ? `(S. ${c.status_quo_page}/${c.script_page_count})` : ""}
                 </option>
               ))
             )}
           </select>
+
+          {activeCourse && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setCourseMenuOpen((v) => !v)}
+                title="Fach bearbeiten oder löschen"
+                className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+              >
+                <MoreVertical className="h-4 w-4" />
+              </button>
+
+              {courseMenuOpen && (
+                <div className="absolute right-0 top-10 z-40 w-48 rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditCourseName(activeCourse.name);
+                      setEditCourseSemester(activeCourse.semester || "");
+                      setEditingCourse(true);
+                      setCourseMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <Edit3 className="h-3.5 w-3.5 text-indigo-500" />
+                    <span>Fach umbenennen</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteActiveCourse()}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Fach löschen</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -635,7 +735,7 @@ export const StudyTab: React.FC = () => {
                   {activeCourse ? (
                     <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <h2 className="truncate text-base font-bold text-slate-900 dark:text-zinc-100">
                             {activeCourse.name}
                           </h2>
@@ -644,7 +744,47 @@ export const StudyTab: React.FC = () => {
                               {activeCourse.semester}
                             </span>
                           )}
+                          {activeCourse.drive_folder_id && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                              <Cloud className="h-3 w-3" />
+                              Drive: Uni/{activeCourse.name}
+                            </span>
+                          )}
                         </div>
+                        {editingCourse && (
+                          <form
+                            onSubmit={(e) => void handleRenameCourse(e)}
+                            className="mt-2 flex flex-wrap items-center gap-2"
+                          >
+                            <input
+                              type="text"
+                              value={editCourseName}
+                              onChange={(e) => setEditCourseName(e.target.value)}
+                              className="rounded-lg border border-indigo-400 bg-slate-50 px-2.5 py-1 text-xs font-semibold outline-none dark:bg-zinc-800"
+                            />
+                            <input
+                              type="text"
+                              value={editCourseSemester}
+                              onChange={(e) => setEditCourseSemester(e.target.value)}
+                              placeholder="Semester"
+                              className="w-28 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-800"
+                            />
+                            <button
+                              type="submit"
+                              className="flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-500"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              <span>Speichern</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingCourse(false)}
+                              className="rounded-lg border border-slate-200 p-1 text-slate-500 dark:border-zinc-700"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </form>
+                        )}
                         <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
                           {activeCourse.script_filename ? (
                             <>
@@ -747,7 +887,24 @@ export const StudyTab: React.FC = () => {
                     </button>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+                  <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-4">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                        Fach zuordnen
+                      </label>
+                      <select
+                        value={sessionCourseId || activeCourse.id}
+                        onChange={(e) => setSessionCourseId(e.target.value)}
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                      >
+                        {courses.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
                     <div>
                       <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
                         Vorlesungstitel

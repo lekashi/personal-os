@@ -331,6 +331,7 @@ class StudyCourseOut(BaseModel):
     script_page_count: int = 0
     status_quo_page: int = 0
     master_summary: str = ""
+    drive_folder_id: str | None = None
     session_count: int = 0
     formula_count: int = 0
     created_at: datetime

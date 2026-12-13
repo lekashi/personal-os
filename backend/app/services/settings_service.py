@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from ..config import DEFAULT_GEMINI_MODEL, ENV_GEMINI_API_KEY, normalize_gemini_model
@@ -108,19 +108,23 @@ def resolve_gemini_api_key(db: Session) -> tuple[str, str]:
 
 
 def is_gdrive_token_active(raw: dict[str, str]) -> bool:
+    """Einheitliche systemweite Prüfung, ob ein gültiger Google-Drive-OAuth-Token vorliegt."""
     if raw.get("gdrive_refresh_token", "").strip() and raw.get("gdrive_client_secret", "").strip():
         return True
     token = raw.get("gdrive_access_token", "").strip()
-    exp_str = raw.get("gdrive_token_expires_at", "").strip()
-    if not token or not exp_str:
+    if not token:
         return False
+    exp_str = raw.get("gdrive_token_expires_at", "").strip()
+    if not exp_str:
+        return True
     try:
         exp_dt = datetime.fromisoformat(exp_str)
         if exp_dt.tzinfo is None:
             exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-        return exp_dt > datetime.now(timezone.utc)
+        # 60s Toleranz gegen leichte Uhrzeitabweichungen
+        return exp_dt > (datetime.now(timezone.utc) - timedelta(seconds=60))
     except ValueError:
-        return False
+        return True
 
 
 def build_settings_response(db: Session) -> SettingsResponse:

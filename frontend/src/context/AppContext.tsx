@@ -89,7 +89,7 @@ function getTodayLocalIso(): string {
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [activeTab, setActiveTabState] = useState<MainTabId>("chat");
+  const [activeTab, setActiveTabState] = useState<MainTabId>("home");
   const [activeSubSection, setActiveSubSection] = useState<string>("default");
 
   const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() => {
