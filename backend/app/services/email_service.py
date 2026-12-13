@@ -6,6 +6,7 @@ import imaplib
 import logging
 import re
 import smtplib
+import socket
 import ssl
 import traceback
 from datetime import datetime, timezone
@@ -69,10 +70,50 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context(cafile=certifi.where())
 
 
+class _IPv4SMTP(smtplib.SMTP):
+    """Erzwingt IPv4 (AF_INET) in Docker-Bridge-Netzwerken ohne IPv6-Routing."""
+
+    def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err: Exception | None = None
+        for family, socktype, proto, _, sockaddr in infos:
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(timeout)
+                sock.connect(sockaddr)
+                return sock
+            except Exception as exc:
+                last_err = exc
+                if sock is not None:
+                    sock.close()
+        raise last_err or OSError(f"Keine IPv4-Verbindung zu {host}:{port}")
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    """Erzwingt IPv4 (AF_INET) mit korrektem SNI-Hostname für Port 465."""
+
+    def _get_socket(self, host: str, port: int, timeout: float) -> socket.socket:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err: Exception | None = None
+        for family, socktype, proto, _, sockaddr in infos:
+            sock = None
+            try:
+                sock = socket.socket(family, socktype, proto)
+                sock.settimeout(timeout)
+                sock.connect(sockaddr)
+                return self.context.wrap_socket(sock, server_hostname=host)
+            except Exception as exc:
+                last_err = exc
+                if sock is not None:
+                    sock.close()
+        raise last_err or OSError(f"Keine IPv4-SSL-Verbindung zu {host}:{port}")
+
+
 def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 15) -> smtplib.SMTP:
     """
-    1. Primär: smtplib.SMTP_SSL('smtp.gmail.com', 465) mit certifi-SSL-Kontext (ohne starttls).
-    2. Fallback: smtplib.SMTP('smtp.gmail.com', 587) + ehlo() + starttls() + ehlo().
+    1. Primär: IPv4 Port 587 mit ehlo() -> starttls() -> ehlo() -> login().
+    2. Fallback: IPv4 Port 465 direkt über SMTP_SSL -> ehlo() -> login().
     """
     clean_addr = addr.strip()
     clean_pw = pw.replace(" ", "").strip()
@@ -80,20 +121,20 @@ def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 15) -> smtplib.SMTP:
     last_exc: Exception | None = None
 
     try:
-        smtp_ssl = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout, context=ctx)
-        smtp_ssl.ehlo()
-        smtp_ssl.login(clean_addr, clean_pw)
-        return smtp_ssl
-    except Exception as exc:
-        last_exc = exc
-
-    try:
-        smtp = smtplib.SMTP("smtp.gmail.com", 587, timeout=timeout)
+        smtp = _IPv4SMTP("smtp.gmail.com", 587, timeout=timeout)
         smtp.ehlo()
         smtp.starttls(context=ctx)
         smtp.ehlo()
         smtp.login(clean_addr, clean_pw)
         return smtp
+    except Exception as exc:
+        last_exc = exc
+
+    try:
+        smtp_ssl = _IPv4SMTP_SSL("smtp.gmail.com", 465, timeout=timeout, context=ctx)
+        smtp_ssl.ehlo()
+        smtp_ssl.login(clean_addr, clean_pw)
+        return smtp_ssl
     except Exception as exc:
         last_exc = exc
 
