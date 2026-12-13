@@ -127,8 +127,6 @@ def update_course(
     course.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(course)
-    if course.drive_folder_id:
-        await upload_file_to_drive_folder(db, dest_path, course.drive_folder_id, orig_name)
     touch_auto_sync(db)
     return build_course_out(db, course)
 
