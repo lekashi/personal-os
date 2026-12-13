@@ -611,6 +611,27 @@ class EmailTestRequest(BaseModel):
     app_password: str | None = None
 
 
+class EmailDraftOut(BaseModel):
+    id: str
+    to_address: str
+    subject: str
+    body: str
+    status: str
+    source: str
+    error_message: str = ""
+    created_at: datetime
+    updated_at: datetime
+    sent_at: datetime | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class EmailDraftApproveRequest(BaseModel):
+    to_address: str | None = None
+    subject: str | None = None
+    body: str | None = None
+
+
 class VoiceAudioTurnResponse(BaseModel):
     transcript: str
     reply: str

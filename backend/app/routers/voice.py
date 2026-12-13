@@ -109,7 +109,10 @@ def _build_voice_tools() -> list[types.Tool]:
                 ),
                 types.FunctionDeclaration(
                     name="send_email",
-                    description="Sendet eine echte E-Mail über das Gmail-Konto von Atlas (SMTP).",
+                    description=(
+                        "Erstellt einen E-Mail-Entwurf zur expliziten Freigabe durch den Nutzer (Human-in-the-Loop). "
+                        "Sendet NICHT blind! Lies dem Nutzer Empfänger, Betreff und Kurzfassung vor und bitte um Bestätigung."
+                    ),
                     parameters=types.Schema(
                         type=types.Type.OBJECT,
                         properties={
@@ -120,12 +123,30 @@ def _build_voice_tools() -> list[types.Tool]:
                         required=["to", "subject", "body"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="confirm_send_email",
+                    description=(
+                        "Versendet einen bereits erstellten E-Mail-Entwurf (draft_id) endgültig über SMTP. "
+                        "NUR aufrufen, nachdem der Nutzer im nächsten Schritt explizit zugestimmt hat!"
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "draft_id": types.Schema(type=types.Type.STRING, description="ID des Entwurfs"),
+                        },
+                        required=["draft_id"],
+                    ),
+                ),
             ]
         )
     ]
 
 
-def _execute_voice_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _execute_voice_tool(
+    name: str,
+    args: dict[str, Any],
+    blocked_draft_ids: set[str] | None = None,
+) -> dict[str, Any]:
     with SessionLocal() as db:
         if name == "create_calendar_entry":
             cat = "external" if args.get("category") == "external" else "local"
@@ -175,8 +196,14 @@ def _execute_voice_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             touch_auto_sync(db)
             return {"ok": True, "result": f"Fakt im Langzeitgedächtnis gespeichert: {full_fact}"}
 
-        if name in ("web_search", "send_email"):
-            result_dict, _ = execute_calendar_tool(db, name, args)
+        if name in ("web_search", "send_email", "confirm_send_email"):
+            result_dict, _ = execute_calendar_tool(
+                db,
+                name,
+                args,
+                source="voice",
+                blocked_draft_ids=blocked_draft_ids,
+            )
             return result_dict
 
     return {"ok": False, "result": f"Unbekanntes Tool: {name}"}
@@ -228,7 +255,7 @@ def post_voice_conversation_turn(
     else:
         model = normalize_gemini_model(payload.model or raw.get("default_gemini_model"))
 
-    os_context = format_context_prompt_block(db)
+    os_context = format_context_prompt_block(db, memory_query=user_msg)
 
     voice_system_prompt = (
         f"{os_context}\n\n"
@@ -240,8 +267,10 @@ def post_voice_conversation_turn(
         "- KALENDER-REGEL: Wenn der Nutzer einen Termin eintragen oder eine Erinnerung setzen möchte, "
         "MUSST du `create_calendar_event` aufrufen (inkl. `reminder_minutes`) und darfst niemals einen Eintrag behaupten, "
         "der nicht erfolgreich in SQLite gespeichert wurde.\n"
-        "- INTERNET & E-MAIL: Für aktuelle Fragen (z. B. Sportergebnisse, Nachrichten) rufe `web_search` auf. "
-        "Für E-Mails nutze `send_email(to, subject, body)`."
+        "- INTERNET & E-MAIL (FREIGABE-PFLICHT): Für aktuelle Fragen rufe `web_search` auf. "
+        "Für E-Mails erstelle zuerst mit `send_email(to, subject, body)` einen Entwurf, lies Empfänger, Betreff und "
+        "Kernaussage vor und bitte um ausdrückliche Bestätigung. Erst nach Zustimmung im nächsten Schritt darf "
+        "`confirm_send_email(draft_id)` aufgerufen werden."
     )
 
     try:
@@ -262,6 +291,7 @@ def post_voice_conversation_turn(
             model=model,
             contents=contents,
             config=cfg,
+            tool_source="voice",
         )
     except GeminiServiceError as exc:
         raise HTTPException(
@@ -523,6 +553,7 @@ async def gemini_live_voice_websocket(websocket: WebSocket) -> None:
             nonlocal total_in_tokens, total_out_tokens
             turn_user_parts: list[str] = []
             turn_model_parts: list[str] = []
+            turn_blocked_draft_ids: set[str] = set()
             try:
                 while not stop_flag.is_set():
                     async for response in session.receive():
@@ -543,7 +574,11 @@ async def gemini_live_voice_websocket(websocket: WebSocket) -> None:
                             for fc in tool_call.function_calls:
                                 fn_name = getattr(fc, "name", "")
                                 fn_args = dict(getattr(fc, "args", {}) or {})
-                                result = _execute_voice_tool(fn_name, fn_args)
+                                result = _execute_voice_tool(
+                                    fn_name,
+                                    fn_args,
+                                    blocked_draft_ids=turn_blocked_draft_ids,
+                                )
                                 fn_responses.append(
                                     types.FunctionResponse(
                                         id=getattr(fc, "id", None),
@@ -610,6 +645,7 @@ async def gemini_live_voice_websocket(websocket: WebSocket) -> None:
                                 schedule_memory_extraction(u_joined, m_joined, source="auto_voice")
                             turn_user_parts.clear()
                             turn_model_parts.clear()
+                            turn_blocked_draft_ids.clear()
                             await websocket.send_json({"type": "turn_complete"})
             except Exception as exc:
                 if not stop_flag.is_set():

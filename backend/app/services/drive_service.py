@@ -27,6 +27,7 @@ from ..config import (
 from ..database import SessionLocal
 from ..models import DriveSyncItem, StudyCourse
 from ..schemas import DriveStatusOut, DriveSyncReportOut
+from .secrets_service import SECRET_SETTING_KEYS
 from .settings_service import (
     get_raw_settings_map,
     is_gdrive_token_active,
@@ -75,6 +76,11 @@ def _atomic_db_snapshot(target_path: Path) -> None:
     try:
         with dst:
             src.backup(dst)
+            placeholders = ",".join("?" for _ in SECRET_SETTING_KEYS)
+            dst.execute(
+                f"UPDATE settings SET value = '' WHERE key IN ({placeholders})",
+                tuple(SECRET_SETTING_KEYS),
+            )
     finally:
         dst.close()
         src.close()

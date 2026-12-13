@@ -8,11 +8,18 @@ services:
     environment:
       - DATABASE_PATH=/app/data/personal_os.db
       - BACKUP_DIR=/app/data/backups
+      - SECRETS_DIR=/app/secrets
       - TZ=${TZ:-Europe/Berlin}
+      - ATLAS_SECRET_KEY=${ATLAS_SECRET_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - ATLAS_GMAIL_ADDRESS=${ATLAS_GMAIL_ADDRESS:-}
+      - ATLAS_GMAIL_APP_PASSWORD=${ATLAS_GMAIL_APP_PASSWORD:-}
+      - GDRIVE_CLIENT_SECRET=${GDRIVE_CLIENT_SECRET:-}
     volumes:
       # Strikte Trennung von Code & Daten: Datenbank überlebt jedes Rebuild / Git-Update
       - ./data:/app/data
+      # Serverseitiger Secret-Store (chmod 600, verschlüsselt, AUSSERHALB von ./data/ & Backups/Drive-Sync)
+      - ./secrets:/app/secrets
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     healthcheck:

@@ -704,6 +704,7 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (res.calendar_updated) {
           bumpCalendarRefresh();
         }
+        window.dispatchEvent(new CustomEvent("atlas:email-draft-created"));
         void refreshStatus();
 
         speakGermanReply(
@@ -783,7 +784,10 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         announcedEmailIdsRef.current.add(pending.id);
         void api.markEmailVoiceAnnounced(pending.id).catch(() => undefined);
 
-        const announcement = `Übrigens, ich habe gerade eine neue E-Mail von ${pending.sender} zum Thema ${pending.subject} bekommen. ${pending.summary}`;
+        const safeSender = pending.sender.replace(/[<>\r\n]+/g, " ").slice(0, 120);
+        const safeSubject = pending.subject.replace(/[<>\r\n]+/g, " ").slice(0, 160);
+        const safeSummary = pending.summary.replace(/<\/?untrusted_email_data[^>]*>/gi, "").trim();
+        const announcement = `Übrigens, ich habe gerade eine neue E-Mail von ${safeSender} zum Thema ${safeSubject} bekommen. ${safeSummary}`;
         setTurns((prev) => [
           ...prev.slice(-14),
           { id: `em_${pending.id}`, role: "model", text: announcement },

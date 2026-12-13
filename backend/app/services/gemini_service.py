@@ -23,7 +23,11 @@ from .drive_service import (
     drive_read_file_sync,
     drive_search_files_sync,
 )
-from .email_service import get_gmail_credentials, send_gmail_smtp
+from .email_service import (
+    approve_and_send_email_draft,
+    create_email_draft,
+    get_gmail_credentials,
+)
 from .memory_service import get_memory_context
 from .settings_service import (
     get_raw_settings_map,
@@ -55,7 +59,12 @@ def build_default_system_instruction(
         else "GOOGLE DRIVE: Aktuell nicht verbunden."
     )
     email_hint = (
-        f"EIGENES GMAIL-KONTO ({gmail_address}): VERBUNDEN. Du kannst mit `send_email(to, subject, body)` selbstständig E-Mails versenden. "
+        f"EIGENES GMAIL-KONTO ({gmail_address}): VERBUNDEN. "
+        "FREIGABE-PFLICHT (HUMAN-IN-THE-LOOP): Du darfst NIEMALS blind eine E-Mail verschicken! "
+        "Rufe zuerst `send_email(to, subject, body)` auf — das erstellt einen Entwurf zur Freigabe. "
+        "Zeige dem Nutzer danach Empfänger, Betreff und vollständigen Text und bitte um ausdrückliche Bestätigung. "
+        "Erst wenn der Nutzer in einer NACHFOLGENDEN Nachricht ausdrücklich zustimmt (oder den Freigabe-Button klickt), "
+        "darf `confirm_send_email(draft_id)` aufgerufen werden. "
         "Falls der Nutzer einen Ort/ein Unternehmen nennt (z. B. ‚Bowling-Arena‘), suche die offizielle E-Mail-Adresse zuerst per `web_search` heraus."
         if gmail_address
         else "EIGENES GMAIL-KONTO: Noch nicht konfiguriert."
@@ -198,7 +207,8 @@ def build_calendar_tools() -> list[types.Tool]:
                 types.FunctionDeclaration(
                     name="send_email",
                     description=(
-                        "Sendet eine echte E-Mail über das eigene Gmail-Konto von Atlas (SMTP). "
+                        "Erstellt einen E-Mail-Entwurf zur expliziten Nutzer-Freigabe (Human-in-the-Loop). "
+                        "Versendet NICHT direkt! Zeige dem Nutzer danach Empfänger, Betreff und Text zur Bestätigung. "
                         "Wenn die Empfänger-Adresse unbekannt ist, suche sie zuerst mit `web_search`."
                     ),
                     parameters=types.Schema(
@@ -220,6 +230,24 @@ def build_calendar_tools() -> list[types.Tool]:
                         required=["to", "subject", "body"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="confirm_send_email",
+                    description=(
+                        "Versendet einen bereits erstellten E-Mail-Entwurf (draft_id) endgültig über SMTP. "
+                        "DARF AUSSCHLIESSLICH aufgerufen werden, nachdem der Nutzer den Entwurf in einer "
+                        "NACHFOLGENDEN Nachricht explizit bestätigt hat! Niemals im selben Turn wie `send_email` aufrufen."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "draft_id": types.Schema(
+                                type=types.Type.STRING,
+                                description="Die draft_id des zuvor erstellten E-Mail-Entwurfs",
+                            ),
+                        },
+                        required=["draft_id"],
+                    ),
+                ),
             ]
         )
     ]
@@ -234,7 +262,14 @@ def _add_minutes_hm(start_hm: str, minutes: int = 60) -> str:
         return "23:59"
 
 
-def execute_calendar_tool(db: Session, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+def execute_calendar_tool(
+    db: Session,
+    name: str,
+    args: dict[str, Any],
+    *,
+    source: str = "chat",
+    blocked_draft_ids: set[str] | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Führt Kalender-Function-Calls direkt auf SQLite aus. Liefert (result_dict, calendar_modified)."""
     if name == "create_calendar_event":
         title = str(args.get("title") or "").strip()
@@ -373,15 +408,30 @@ def execute_calendar_tool(db: Session, name: str, args: dict[str, Any]) -> tuple
         }, False
 
     if name == "send_email":
-        return (
-            send_gmail_smtp(
-                db,
-                to=str(args.get("to") or ""),
-                subject=str(args.get("subject") or ""),
-                body=str(args.get("body") or ""),
-            ),
-            False,
+        draft_res = create_email_draft(
+            db,
+            to=str(args.get("to") or ""),
+            subject=str(args.get("subject") or ""),
+            body=str(args.get("body") or ""),
+            source=source,
         )
+        if draft_res.get("ok") and draft_res.get("draft_id") and blocked_draft_ids is not None:
+            blocked_draft_ids.add(str(draft_res["draft_id"]))
+        return draft_res, False
+
+    if name == "confirm_send_email":
+        draft_id = str(args.get("draft_id") or "").strip()
+        if not draft_id:
+            return {"ok": False, "error": "draft_id fehlt."}, False
+        if blocked_draft_ids is not None and draft_id in blocked_draft_ids:
+            return {
+                "ok": False,
+                "error": (
+                    "Sicherheitssperre: Dieser Entwurf wurde erst in diesem Schritt erstellt. "
+                    "Warte auf die explizite Bestätigung des Nutzers in der nächsten Nachricht oder per UI-Button."
+                ),
+            }, False
+        return approve_and_send_email_draft(db, draft_id=draft_id), False
 
     if name == "search_google_drive":
         return (
@@ -534,6 +584,7 @@ def get_client_and_system_prompt(
     db: Session,
     custom_system_prompt: str | None = None,
     include_memory: bool = True,
+    memory_query: str | None = None,
 ) -> tuple[genai.Client, str]:
     api_key, _ = resolve_gemini_api_key(db)
     if not api_key:
@@ -553,7 +604,7 @@ def get_client_and_system_prompt(
         gmail_address=gmail_addr if (gmail_addr and gmail_pw) else "",
     )
     if include_memory:
-        mem_block = get_memory_context(db)
+        mem_block = get_memory_context(db, query=memory_query)
         if mem_block:
             sys_instruction = f"{sys_instruction}\n\n{mem_block}"
     client = genai.Client(api_key=api_key)
@@ -601,12 +652,15 @@ def run_generate_with_calendar_tools(
     contents: list[types.Content],
     config: types.GenerateContentConfig,
     max_tool_rounds: int = 4,
+    tool_source: str = "chat",
 ) -> tuple[Any, bool]:
     """
     Führt generate_content mit Kalender-Tool-Calling aus und übernimmt bei jedem
     functionCall den vollständigen originalen candidates[0].content (inkl. thought_signature).
+    Verhindert per blocked_draft_ids, dass ein E-Mail-Entwurf im selben Turn bestätigt wird.
     """
     calendar_updated = False
+    blocked_draft_ids: set[str] = set()
     response = client.models.generate_content(
         model=model,
         contents=contents,
@@ -635,7 +689,13 @@ def run_generate_with_calendar_tools(
         for fc in fn_calls:
             fn_name = getattr(fc, "name", "")
             fn_args = dict(getattr(fc, "args", {}) or {})
-            result_dict, modified = execute_calendar_tool(db, fn_name, fn_args)
+            result_dict, modified = execute_calendar_tool(
+                db,
+                fn_name,
+                fn_args,
+                source=tool_source,
+                blocked_draft_ids=blocked_draft_ids,
+            )
             if modified:
                 calendar_updated = True
             response_parts.append(
@@ -662,7 +722,9 @@ def generate_chat_completion(
     attachments: list[ChatAttachmentIn] | None = None,
 ) -> tuple[str, int, int, float, bool]:
     model = normalize_gemini_model(model)
-    client, sys_instruction = get_client_and_system_prompt(db, custom_system_prompt)
+    client, sys_instruction = get_client_and_system_prompt(
+        db, custom_system_prompt, memory_query=user_message
+    )
     contents, prompt_chars = _build_contents(history, user_message, attachments=attachments)
     config = types.GenerateContentConfig(
         system_instruction=sys_instruction,
@@ -676,6 +738,7 @@ def generate_chat_completion(
             model=model,
             contents=contents,
             config=config,
+            tool_source="chat",
         )
     except Exception as exc:
         raise _translate_sdk_error(exc) from exc
@@ -710,6 +773,7 @@ def stream_chat_completion(
     collected_parts: list[str] = []
     last_usage: Any = None
     calendar_updated = False
+    blocked_draft_ids: set[str] = set()
 
     try:
         for _ in range(4):
@@ -754,10 +818,18 @@ def stream_chat_completion(
                 for fc in pending_calls:
                     fn_name = getattr(fc, "name", "")
                     fn_args = dict(getattr(fc, "args", {}) or {})
-                    result_dict, modified = execute_calendar_tool(tool_db, fn_name, fn_args)
+                    result_dict, modified = execute_calendar_tool(
+                        tool_db,
+                        fn_name,
+                        fn_args,
+                        source="chat",
+                        blocked_draft_ids=blocked_draft_ids,
+                    )
                     if modified:
                         calendar_updated = True
                         yield {"type": "calendar_updated", "event": result_dict}
+                    if fn_name == "send_email" and result_dict.get("status") == "pending_approval":
+                        yield {"type": "email_draft_created", "draft": result_dict}
                     response_parts.append(
                         types.Part.from_function_response(name=fn_name, response=result_dict)
                     )

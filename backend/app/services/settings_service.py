@@ -1,13 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
-from ..config import DEFAULT_GEMINI_MODEL, ENV_GEMINI_API_KEY, normalize_gemini_model
+from ..config import (
+    DEFAULT_GEMINI_MODEL,
+    ENV_ATLAS_GMAIL_ADDRESS,
+    ENV_GEMINI_API_KEY,
+    normalize_gemini_model,
+)
 from ..models import Setting
 from ..schemas import SettingsResponse, SettingsUpdateRequest
+from .secrets_service import (
+    SECRET_SETTING_KEYS,
+    get_secret,
+    get_secret_source,
+    migrate_plaintext_secrets_from_db,
+    set_secret,
+)
 
 DEFAULT_SETTINGS: dict[str, str] = {
     "theme_mode": "dark",
@@ -68,16 +81,36 @@ def ensure_default_settings(db: Session) -> None:
             model_row.updated_at = datetime.now(timezone.utc)
             db.commit()
 
+    # Sicherheits-Migration: Eventuelle Klartext-Secrets aus personal_os.db in /app/secrets auslagern
+    migrate_plaintext_secrets_from_db(db)
+
 
 def get_raw_settings_map(db: Session) -> dict[str, str]:
     rows = db.query(Setting).all()
     result = dict(DEFAULT_SETTINGS)
     for row in rows:
-        result[row.key] = row.value
+        if row.key not in SECRET_SETTING_KEYS:
+            result[row.key] = row.value
+    # Alle sensiblen Schlüssel ausschließlich aus dem externen Secret-Store (.env / /app/secrets) laden
+    for secret_key in SECRET_SETTING_KEYS:
+        result[secret_key] = get_secret(secret_key)
+    if not result.get("atlas_gmail_address", "").strip() and ENV_ATLAS_GMAIL_ADDRESS:
+        result["atlas_gmail_address"] = ENV_ATLAS_GMAIL_ADDRESS
     return result
 
 
 def set_setting(db: Session, key: str, value: str, commit: bool = True) -> None:
+    if key in SECRET_SETTING_KEYS:
+        # Secrets NIEMALS im Klartext in SQLite schreiben — nur extern speichern & SQLite leer halten
+        set_secret(key, value)
+        row = db.query(Setting).filter(Setting.key == key).first()
+        if row is not None and row.value:
+            row.value = ""
+            row.updated_at = datetime.now(timezone.utc)
+            if commit:
+                db.commit()
+        return
+
     row = db.query(Setting).filter(Setting.key == key).first()
     if row is None:
         row = Setting(key=key, value=value)
@@ -99,11 +132,11 @@ def mask_api_key(key: str) -> str:
 
 
 def resolve_gemini_api_key(db: Session) -> tuple[str, str]:
-    """Liefert (api_key, source) mit Priorität Datenbank -> Umgebungsvariable."""
-    raw = get_raw_settings_map(db)
-    db_key = raw.get("gemini_api_key", "").strip()
-    if db_key:
-        return db_key, "database"
+    """Liefert (api_key, source) aus dem externen Secret-Store / Umgebungsvariable."""
+    key = get_secret("gemini_api_key").strip()
+    if key:
+        src = get_secret_source("gemini_api_key")
+        return key, ("env" if src == "env" else "database")
     if ENV_GEMINI_API_KEY:
         return ENV_GEMINI_API_KEY, "env"
     return "", "none"
@@ -218,8 +251,10 @@ def update_settings(db: Session, payload: SettingsUpdateRequest) -> SettingsResp
         payload.atlas_gmail_app_password is not None
         and payload.atlas_gmail_app_password.strip()
     ):
-        clean_pw = payload.atlas_gmail_app_password.replace(" ", "").strip()
-        set_setting(db, "atlas_gmail_app_password", clean_pw, commit=False)
+        clean_pw = re.sub(r"\s+", "", payload.atlas_gmail_app_password)
+        # Maskierungszeichen niemals über echtes Passwort speichern
+        if not any(ch in clean_pw for ch in ("•", "*", "●", "…")) and "gespeichert" not in clean_pw.lower():
+            set_setting(db, "atlas_gmail_app_password", clean_pw, commit=False)
     if payload.chat_mic_enabled is not None:
         set_setting(
             db,

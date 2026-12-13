@@ -9,6 +9,7 @@ from typing import Any
 
 from google import genai
 from google.genai import types
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from ..config import DEFAULT_GEMINI_MODEL
@@ -74,37 +75,153 @@ def normalize_memory_category(cat: str | None) -> str:
     return normalized if normalized in VALID_MEMORY_CATEGORIES else "allgemein"
 
 
-def get_memory_context(db: Session, max_items: int = 80) -> str:
+_FTS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "aber", "alle", "als", "also", "auch", "auf", "aus", "bei", "bin", "bis", "bist",
+        "bitte", "dabei", "dadurch", "dafür", "damit", "dann", "das", "dass", "dein", "deine",
+        "dem", "den", "denn", "der", "des", "dich", "die", "dies", "diese", "dieser", "dir",
+        "doch", "dort", "durch", "ein", "eine", "einem", "einen", "einer", "eines", "für",
+        "gib", "gibt", "hab", "habe", "haben", "hat", "hatte", "heute", "hier", "ich", "ihm",
+        "ihn", "ihr", "ihre", "ist", "jetzt", "kann", "kannst", "kein", "keine", "mal",
+        "mein", "meine", "meinem", "meinen", "mich", "mir", "mit", "morgen", "muss", "nach",
+        "nicht", "noch", "nun", "nur", "oder", "ohne", "sag", "schon", "sehr", "sein",
+        "seine", "sich", "sie", "sind", "soll", "über", "und", "uns", "unser", "unter",
+        "vom", "von", "vor", "wann", "war", "was", "weil", "welche", "wenn", "wer", "werde",
+        "wie", "wieder", "will", "wir", "wird", "wirst", "wo", "würde", "zum", "zur", "zwar",
+        "the", "and", "for", "with", "that", "this", "from", "have", "what", "when", "where",
+    }
+)
+
+
+def _build_fts5_match_query(raw_query: str | None) -> str:
+    """Baut eine sichere FTS5-OR-Präfix-Suchanfrage aus Nutzertext (ohne FTS5-Syntaxfehler)."""
+    if not raw_query:
+        return ""
+    tokens = re.findall(r"[0-9A-Za-zÄÖÜäöüß]{3,}", raw_query.lower())
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok in _FTS_STOPWORDS or tok in seen:
+            continue
+        seen.add(tok)
+        filtered.append(tok)
+        if len(filtered) >= 8:
+            break
+    if not filtered:
+        return ""
+    return " OR ".join(f'"{tok}"*' for tok in filtered)
+
+
+def search_memories_fts(db: Session, query: str | None, limit: int = 15) -> list[Memory]:
+    """Durchsucht memories schnell und skalierbar über SQLite FTS5 (BM25-Ranking)."""
+    match_expr = _build_fts5_match_query(query)
+    if not match_expr:
+        return []
+
+    try:
+        rows = db.execute(
+            text(
+                "SELECT memory_id FROM memories_fts "
+                "WHERE memories_fts MATCH :q "
+                "ORDER BY bm25(memories_fts) "
+                "LIMIT :lim"
+            ),
+            {"q": match_expr, "lim": max(1, limit)},
+        ).fetchall()
+        ids = [str(r[0]) for r in rows if r and r[0]]
+        if not ids:
+            return []
+        mem_rows = db.query(Memory).filter(Memory.id.in_(ids)).all()
+        by_id = {m.id: m for m in mem_rows}
+        return [by_id[mid] for mid in ids if mid in by_id]
+    except Exception as exc:
+        logger.debug("FTS5-Suche Fallback auf LIKE: %s", exc)
+        first_terms = re.findall(r"[0-9A-Za-zÄÖÜäöüß]{3,}", (query or "").lower())[:3]
+        if not first_terms:
+            return []
+        q = db.query(Memory)
+        for term in first_terms[:1]:
+            q = q.filter(Memory.content.ilike(f"%{term}%"))
+        return q.order_by(Memory.updated_at.desc()).limit(limit).all()
+
+
+def get_memory_context(
+    db: Session,
+    query: str | None = None,
+    core_limit: int = 5,
+    max_items: int = 15,
+    max_chars: int = 2800,
+) -> str:
     """
-    Formatiert alle gespeicherten Langzeit-Erinnerungen kompakt als System-Prompt-Block
-    für Text-Chat, Sprachchat und KI-Tages-Briefing.
+    Skalierbarer, streng begrenzter Memory-Kontext (gegen Token-Explosion):
+    1. Festes Kernprofil: bis zu `core_limit` (5) Einträge aus `person`/`praeferenz`.
+    2. Relevanz-Abruf: relevanteste Einträge passend zur aktuellen Nutzerfrage per SQLite FTS5.
+    3. Auffüllung: bis max. `max_items` (15) gesamt mit den neuesten Einträgen + hartem Zeichenlimit.
     """
-    rows = (
+    selected_core: list[Memory] = (
         db.query(Memory)
+        .filter(Memory.category.in_(("person", "praeferenz")))
         .order_by(Memory.updated_at.desc())
-        .limit(max_items)
+        .limit(core_limit)
         .all()
     )
-    if not rows:
+    selected_ids: set[str] = {m.id for m in selected_core}
+
+    remaining_slots = max(0, max_items - len(selected_core))
+    selected_relevant: list[Memory] = []
+
+    if remaining_slots > 0 and query and query.strip():
+        fts_hits = search_memories_fts(db, query, limit=max_items)
+        for hit in fts_hits:
+            if hit.id not in selected_ids:
+                selected_relevant.append(hit)
+                selected_ids.add(hit.id)
+                if len(selected_relevant) >= remaining_slots:
+                    break
+
+    # Restplätze bis max_items mit den aktuellsten Einträgen auffüllen
+    still_needed = max(0, max_items - len(selected_core) - len(selected_relevant))
+    if still_needed > 0:
+        recent_q = db.query(Memory)
+        if selected_ids:
+            recent_q = recent_q.filter(~Memory.id.in_(selected_ids))
+        recent_rows = (
+            recent_q.order_by(Memory.updated_at.desc())
+            .limit(still_needed)
+            .all()
+        )
+        selected_relevant.extend(recent_rows)
+
+    if not selected_core and not selected_relevant:
         return ""
 
-    grouped: dict[str, list[str]] = {}
-    for row in rows:
-        cat = normalize_memory_category(row.category)
-        grouped.setdefault(cat, []).append(row.content.strip())
-
     lines: list[str] = [
-        "=== LANGZEITGEDÄCHTNIS ÜBER DEN NUTZER (ATLAS MEMORY) ===",
-        "Nutze diese bekannten Fakten über den Nutzer natürlich und proaktiv, ohne jedes Mal explizit darauf hinzuweisen:",
+        "=== LANGZEITGEDÄCHTNIS ÜBER DEN NUTZER (ATLAS MEMORY — KOMPAKT) ===",
+        "Nutze diese bekannten Fakten natürlich und proaktiv, ohne jedes Mal explizit darauf hinzuweisen:",
     ]
-    for cat_key in VALID_MEMORY_CATEGORIES:
-        entries = grouped.get(cat_key)
-        if not entries:
-            continue
-        label = CATEGORY_DISPLAY_NAMES.get(cat_key, cat_key.capitalize())
-        lines.append(f"[{label}]")
-        for fact in entries:
-            lines.append(f"- {fact}")
+    used_chars = sum(len(x) for x in lines)
+
+    def _append_section(title: str, items: list[Memory]) -> None:
+        nonlocal used_chars
+        if not items or used_chars >= max_chars:
+            return
+        lines.append(f"[{title}]")
+        used_chars += len(title) + 3
+        for row in items:
+            cat = CATEGORY_DISPLAY_NAMES.get(
+                normalize_memory_category(row.category), row.category
+            )
+            entry_line = f"- ({cat}) {row.content.strip()[:280]}"
+            if used_chars + len(entry_line) > max_chars:
+                break
+            lines.append(entry_line)
+            used_chars += len(entry_line) + 1
+
+    _append_section("Kernprofil", selected_core)
+    _append_section(
+        "Relevante & aktuelle Erinnerungen" if query else "Aktuelle Erinnerungen",
+        selected_relevant,
+    )
 
     return "\n".join(lines)
 

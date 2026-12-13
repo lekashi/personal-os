@@ -92,6 +92,7 @@ export const SettingsTab: React.FC = () => {
   const [atlasGmailAppPw, setAtlasGmailAppPw] = useState<string>("");
   const [testingGmail, setTestingGmail] = useState<boolean>(false);
   const [savingGmail, setSavingGmail] = useState<boolean>(false);
+  const [gmailDiag, setGmailDiag] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Google Drive Status & Sync-Bericht
   const [driveStatus, setDriveStatus] = useState<DriveStatus | null>(null);
@@ -474,24 +475,27 @@ export const SettingsTab: React.FC = () => {
 
   const handleTestAtlasGmail = async () => {
     setTestingGmail(true);
+    setGmailDiag(null);
     try {
+      const typedPw = atlasGmailAppPw.trim();
       // Falls ein neues Passwort eingegeben wurde, zuerst sauber speichern
-      if (atlasGmailAppPw.trim()) {
+      if (typedPw) {
         await saveSettings({
           atlas_gmail_address: atlasGmailAddress.trim(),
-          atlas_gmail_app_password: atlasGmailAppPw.trim(),
+          atlas_gmail_app_password: typedPw,
         });
         setAtlasGmailAppPw("");
       }
       const res = await api.testGmailConnection({
         gmail_address: atlasGmailAddress.trim() || undefined,
+        app_password: typedPw || undefined,
       });
+      setGmailDiag({ ok: true, text: res.message });
       showToast("ok", res.message);
     } catch (err) {
-      showToast(
-        "err",
-        err instanceof ApiError ? err.message : "Gmail-Verbindungstest fehlgeschlagen."
-      );
+      const msg = err instanceof ApiError ? err.message : "Gmail-Verbindungstest fehlgeschlagen.";
+      setGmailDiag({ ok: false, text: msg });
+      showToast("err", msg.split("\n")[0] || msg);
     } finally {
       setTestingGmail(false);
     }
@@ -1102,7 +1106,20 @@ export const SettingsTab: React.FC = () => {
           <p className="mt-2 text-[11px] text-slate-500 dark:text-zinc-400">
             Hinweis: Google erfordert für SMTP/IMAP ein 16-stelliges{" "}
             <strong>App-Passwort</strong> aus dem Google-Konto (Sicherheit → 2-Faktor-Authentifizierung → App-Passwörter).
+            Secrets werden serverseitig verschlüsselt außerhalb von <code>personal_os.db</code> gespeichert.
           </p>
+
+          {gmailDiag && (
+            <pre
+              className={`mt-3 max-h-56 overflow-auto whitespace-pre-wrap rounded-xl border p-3 font-mono text-[11px] leading-relaxed ${
+                gmailDiag.ok
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                  : "border-rose-500/40 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+              }`}
+            >
+              {gmailDiag.text}
+            </pre>
+          )}
 
           <div className="mt-4 flex flex-wrap justify-end gap-2">
             <button

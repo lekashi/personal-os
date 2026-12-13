@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from ..config import APP_TZ, BACKUP_DIR, DATABASE_PATH
 from ..database import SessionLocal
 from ..schemas import BackupFileOut, BackupStatusOut
+from .secrets_service import SECRET_SETTING_KEYS
 from .settings_service import get_raw_settings_map, set_setting
 
 logger = logging.getLogger("personal_os.backup")
@@ -19,13 +20,18 @@ MAX_AUTO_BACKUPS = 14
 
 
 def _atomic_sqlite_backup(source_db: Path, target_db: Path) -> None:
-    """Erstellt ein konsistentes Online-Backup der SQLite-Datenbank (auch im laufenden WAL-Betrieb)."""
+    """Erstellt ein konsistentes Online-Backup der SQLite-Datenbank und bereinigt sicherheitshalber alle Secret-Keys."""
     target_db.parent.mkdir(parents=True, exist_ok=True)
     src_conn = sqlite3.connect(str(source_db), timeout=30)
     dst_conn = sqlite3.connect(str(target_db), timeout=30)
     try:
         with dst_conn:
             src_conn.backup(dst_conn)
+            placeholders = ",".join("?" for _ in SECRET_SETTING_KEYS)
+            dst_conn.execute(
+                f"UPDATE settings SET value = '' WHERE key IN ({placeholders})",
+                tuple(SECRET_SETTING_KEYS),
+            )
     finally:
         dst_conn.close()
         src_conn.close()

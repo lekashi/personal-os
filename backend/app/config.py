@@ -17,6 +17,12 @@ BACKUP_DIR = Path(
     os.getenv("BACKUP_DIR", str(DATA_DIR / "backups"))
 ).resolve()
 
+# Serverseitiger Secret-Speicher AUSSERHALB von ./data/ und ./data/backups/ (kein Backup, kein Drive-Sync, kein Git)
+SECRETS_DIR = Path(
+    os.getenv("SECRETS_DIR", str(REPO_ROOT / "secrets"))
+).resolve()
+SECRETS_ENV_FILE = (SECRETS_DIR / "atlas_secrets.env").resolve()
+
 STUDY_DIR = (DATA_DIR / "study").resolve()
 COURSES_DIR = (STUDY_DIR / "courses").resolve()
 SESSIONS_DIR = (STUDY_DIR / "sessions").resolve()
@@ -30,6 +36,10 @@ except Exception:
     APP_TZ = ZoneInfo("UTC")
 
 ENV_GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+ENV_ATLAS_SECRET_KEY = os.getenv("ATLAS_SECRET_KEY", "").strip()
+ENV_ATLAS_GMAIL_ADDRESS = os.getenv("ATLAS_GMAIL_ADDRESS", "").strip()
+ENV_ATLAS_GMAIL_APP_PASSWORD = os.getenv("ATLAS_GMAIL_APP_PASSWORD", "").strip()
+ENV_GDRIVE_CLIENT_SECRET = os.getenv("GDRIVE_CLIENT_SECRET", "").strip()
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 

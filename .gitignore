@@ -9,9 +9,10 @@ data/sync/*
 !data/.gitkeep
 !data/backups/.gitkeep
 
-# Environment
+# Environment & serverseitige Secrets (niemals committen!)
 .env
 .env.local
+secrets/
 
 # Python
 __pycache__/

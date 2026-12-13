@@ -432,6 +432,19 @@ export interface EmailNotificationItem {
   created_at: string;
 }
 
+export interface EmailDraftItem {
+  id: string;
+  to_address: string;
+  subject: string;
+  body: string;
+  status: string;
+  source: string;
+  error_message: string;
+  created_at: string;
+  updated_at: string;
+  sent_at?: string | null;
+}
+
 export interface ApiUsageStats {
   month_label: string;
   month_input_tokens: number;

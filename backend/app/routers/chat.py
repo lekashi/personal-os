@@ -288,7 +288,9 @@ def stream_chat_message(
 
     # API-Key vor Öffnen des Streams prüfen, damit fehlender Key sofort klaren HTTP-400 liefert
     try:
-        client, sys_instruction = get_client_and_system_prompt(db, custom_sys_prompt)
+        client, sys_instruction = get_client_and_system_prompt(
+            db, custom_sys_prompt, memory_query=user_text
+        )
     except GeminiServiceError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -315,6 +317,8 @@ def stream_chat_message(
             if item["type"] == "delta":
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             elif item["type"] == "calendar_updated":
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+            elif item["type"] == "email_draft_created":
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             elif item["type"] == "error":
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"

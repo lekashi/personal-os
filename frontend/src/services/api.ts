@@ -12,6 +12,7 @@ import type {
   DailyQuizStats,
   DriveStatus,
   DriveSyncReport,
+  EmailDraftItem,
   EmailNotificationItem,
   ExamSubmission,
   FormulaItem,
@@ -171,10 +172,34 @@ export const api = {
   testGmailConnection: (params?: {
     gmail_address?: string;
     app_password?: string;
-  }): Promise<{ ok: boolean; email: string; unseen_count: number; message: string }> =>
+  }): Promise<{
+    ok: boolean;
+    email: string;
+    unseen_count: number;
+    pw_length?: number;
+    pw_is_ascii?: boolean;
+    message: string;
+  }> =>
     requestJson("/api/email/test", {
       method: "POST",
       body: JSON.stringify(params || {}),
+    }),
+
+  listEmailDrafts: (status = "pending_approval"): Promise<EmailDraftItem[]> =>
+    requestJson<EmailDraftItem[]>(`/api/email/drafts?status=${encodeURIComponent(status)}`),
+
+  approveEmailDraft: (
+    draftId: string,
+    payload?: { to_address?: string; subject?: string; body?: string }
+  ): Promise<{ ok: boolean; draft_id: string; status: string; to?: string; subject?: string }> =>
+    requestJson(`/api/email/drafts/${encodeURIComponent(draftId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
+
+  rejectEmailDraft: (draftId: string): Promise<{ ok: boolean; draft_id: string; status: string }> =>
+    requestJson(`/api/email/drafts/${encodeURIComponent(draftId)}/reject`, {
+      method: "POST",
     }),
 
   getUnreadEmails: (includeRecent = false): Promise<EmailNotificationItem[]> =>
@@ -313,6 +338,8 @@ export const api = {
             callbacks.onDelta(parsed.text || "");
           } else if (parsed.type === "calendar_updated") {
             callbacks.onCalendarUpdated?.();
+          } else if (parsed.type === "email_draft_created") {
+            window.dispatchEvent(new CustomEvent("atlas:email-draft-created"));
           } else if (parsed.type === "error") {
             throw new ApiError(
               parsed.message || "Fehler bei der Gemini-Anfrage.",

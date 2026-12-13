@@ -86,6 +86,50 @@ def run_schema_migrations(engine: Engine) -> None:
                         },
                     )
 
+        # SQLite FTS5 Volltext-Index + Sync-Trigger für skalierbare Memory-Suche (get_memory_context)
+        if has_memories:
+            try:
+                conn.execute(
+                    text(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5("
+                        "memory_id UNINDEXED, category, content, "
+                        "tokenize='unicode61 remove_diacritics 2')"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN "
+                        "INSERT INTO memories_fts(memory_id, category, content) "
+                        "VALUES (new.id, new.category, new.content); END;"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE ON memories BEGIN "
+                        "DELETE FROM memories_fts WHERE memory_id = old.id; "
+                        "INSERT INTO memories_fts(memory_id, category, content) "
+                        "VALUES (new.id, new.category, new.content); END;"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN "
+                        "DELETE FROM memories_fts WHERE memory_id = old.id; END;"
+                    )
+                )
+                mem_total = conn.execute(text("SELECT COUNT(*) FROM memories")).scalar() or 0
+                fts_total = conn.execute(text("SELECT COUNT(*) FROM memories_fts")).scalar() or 0
+                if mem_total != fts_total:
+                    conn.execute(text("DELETE FROM memories_fts"))
+                    conn.execute(
+                        text(
+                            "INSERT INTO memories_fts(memory_id, category, content) "
+                            "SELECT id, category, content FROM memories"
+                        )
+                    )
+            except Exception as exc:
+                logger.warning("FTS5-Index für memories übersprungen: %s", exc)
+
         mig_table = conn.execute(
             text("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
         ).fetchone()
@@ -109,6 +153,17 @@ def run_schema_migrations(engine: Engine) -> None:
                 {
                     "v": "2026_12_phase3_memory_voice_v1",
                     "d": "Phase 3 memories Tabelle für automatisches Langzeitgedächtnis & Gemini-Import",
+                    "ts": now_iso,
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) "
+                    "VALUES (:v, :d, :ts)"
+                ),
+                {
+                    "v": "2026_12_security_fts5_drafts_v1",
+                    "d": "SQLite FTS5 Memory-Index, E-Mail-Freigabe-Entwürfe & Secrets-Auslagerung",
                     "ts": now_iso,
                 },
             )

@@ -5,10 +5,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import EmailNotification
-from ..schemas import EmailNotificationOut, EmailReplyRequest, EmailTestRequest
+from ..models import EmailDraft, EmailNotification
+from ..schemas import (
+    EmailDraftApproveRequest,
+    EmailDraftOut,
+    EmailNotificationOut,
+    EmailReplyRequest,
+    EmailTestRequest,
+)
 from ..services.email_service import (
+    approve_and_send_email_draft,
     poll_gmail_inbox_once,
+    reject_email_draft,
     send_gmail_smtp,
     test_gmail_connection,
 )
@@ -27,7 +35,57 @@ def post_test_gmail(
         override_pw=payload.app_password if payload else None,
     )
     if not res.get("ok"):
-        raise HTTPException(status_code=400, detail={"message": res.get("message")})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": res.get("message"),
+                "pw_length": res.get("pw_length"),
+                "pw_is_ascii": res.get("pw_is_ascii"),
+                "port_errors": res.get("port_errors"),
+            },
+        )
+    return res
+
+
+@router.get("/drafts", response_model=list[EmailDraftOut])
+def list_email_drafts(
+    status: str | None = Query(default="pending_approval"),
+    db: Session = Depends(get_db),
+) -> list[EmailDraftOut]:
+    query = db.query(EmailDraft)
+    if status and status != "all":
+        query = query.filter(EmailDraft.status == status)
+    rows = query.order_by(EmailDraft.created_at.desc()).limit(20).all()
+    return [EmailDraftOut.model_validate(r) for r in rows]
+
+
+@router.post("/drafts/{draft_id}/approve")
+def post_approve_email_draft(
+    draft_id: str,
+    payload: EmailDraftApproveRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Human-in-the-Loop Freigabe: Sendet einen wartenden E-Mail-Entwurf erst nach Bestätigung."""
+    res = approve_and_send_email_draft(
+        db,
+        draft_id=draft_id,
+        override_to=payload.to_address if payload else None,
+        override_subject=payload.subject if payload else None,
+        override_body=payload.body if payload else None,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail={"message": res.get("error")})
+    return res
+
+
+@router.post("/drafts/{draft_id}/reject")
+def post_reject_email_draft(
+    draft_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    res = reject_email_draft(db, draft_id=draft_id)
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail={"message": res.get("error")})
     return res
 
 

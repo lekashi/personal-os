@@ -131,7 +131,7 @@ def collect_personal_os_highlights(db: Session) -> dict[str, Any]:
     }
 
 
-def format_context_prompt_block(db: Session) -> str:
+def format_context_prompt_block(db: Session, memory_query: str | None = None) -> str:
     """Erstellt einen kompakten System-Kontext-Block für Atlas (Briefing & Live-Voice-Agent)."""
     raw = get_raw_settings_map(db)
     ai_name = raw.get("ai_name") or "Atlas"
@@ -149,7 +149,9 @@ def format_context_prompt_block(db: Session) -> str:
 
     gmail_addr, gmail_pw = get_gmail_credentials(db)
     gmail_line = (
-        f"ATLAS GMAIL-KONTO: VERBUNDEN ({gmail_addr}). Nutze `send_email(to, subject, body)` für E-Mail-Versand."
+        f"ATLAS GMAIL-KONTO: VERBUNDEN ({gmail_addr}). "
+        "FREIGABE-PFLICHT: Nutze `send_email(to, subject, body)` ausschließlich zum Erstellen eines Entwurfs "
+        "und sende erst nach ausdrücklicher Bestätigung des Nutzers via `confirm_send_email(draft_id)`."
         if (gmail_addr and gmail_pw)
         else "ATLAS GMAIL-KONTO: Noch nicht konfiguriert."
     )
@@ -202,7 +204,7 @@ def format_context_prompt_block(db: Session) -> str:
         f"(von {h['total_quiz_count']} gesamt)."
     )
 
-    mem_block = get_memory_context(db)
+    mem_block = get_memory_context(db, query=memory_query)
     if mem_block:
         lines.append("\n" + mem_block)
     elif h["memories"]:

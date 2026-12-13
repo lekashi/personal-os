@@ -31,6 +31,7 @@ from ..services.gemini_service import (
 from ..services.memory_service import (
     import_memories_from_raw_text,
     normalize_memory_category,
+    search_memories_fts,
 )
 from ..services.settings_service import get_raw_settings_map, touch_auto_sync
 
@@ -285,7 +286,15 @@ def ask_second_brain(
     raw = get_raw_settings_map(db)
     model = normalize_gemini_model(raw.get("default_gemini_model"))
 
-    memories = db.query(Memory).order_by(Memory.updated_at.desc()).limit(100).all()
+    # Skalierbar via SQLite FTS5 (Top-25 relevanteste Treffer + aktuelle Ergänzung)
+    fts_matches = search_memories_fts(db, payload.query, limit=25)
+    seen_ids = {m.id for m in fts_matches}
+    recent_fill = (
+        db.query(Memory)
+        .filter(~Memory.id.in_(seen_ids)) if seen_ids else db.query(Memory)
+    )
+    extra = recent_fill.order_by(Memory.updated_at.desc()).limit(max(0, 25 - len(fts_matches))).all()
+    memories = [*fts_matches, *extra]
     courses = db.query(StudyCourse).all()
 
     kb_blocks: list[str] = [
