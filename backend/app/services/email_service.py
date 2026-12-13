@@ -14,6 +14,7 @@ from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+import certifi
 from google import genai
 from google.genai import types
 from sqlalchemy.orm import Session
@@ -64,12 +65,39 @@ def get_gmail_credentials(db: Session) -> tuple[str, str]:
     return addr, pw
 
 
-def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 20) -> smtplib.SMTP_SSL:
-    """Baut eine Gmail-SMTP_SSL-Verbindung direkt über Port 465 auf (ohne starttls)."""
-    smtp_ssl = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout)
-    smtp_ssl.ehlo()
-    smtp_ssl.login(addr, pw)
-    return smtp_ssl
+def _ssl_context() -> ssl.SSLContext:
+    return ssl.create_default_context(cafile=certifi.where())
+
+
+def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 15) -> smtplib.SMTP:
+    """
+    1. Primär: smtplib.SMTP_SSL('smtp.gmail.com', 465) mit certifi-SSL-Kontext (ohne starttls).
+    2. Fallback: smtplib.SMTP('smtp.gmail.com', 587) + ehlo() + starttls() + ehlo().
+    """
+    clean_addr = addr.strip()
+    clean_pw = pw.replace(" ", "").strip()
+    ctx = _ssl_context()
+    last_exc: Exception | None = None
+
+    try:
+        smtp_ssl = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout, context=ctx)
+        smtp_ssl.ehlo()
+        smtp_ssl.login(clean_addr, clean_pw)
+        return smtp_ssl
+    except Exception as exc:
+        last_exc = exc
+
+    try:
+        smtp = smtplib.SMTP("smtp.gmail.com", 587, timeout=timeout)
+        smtp.ehlo()
+        smtp.starttls(context=ctx)
+        smtp.ehlo()
+        smtp.login(clean_addr, clean_pw)
+        return smtp
+    except Exception as exc:
+        last_exc = exc
+
+    raise last_exc or RuntimeError("SMTP-Verbindung fehlgeschlagen.")
 
 
 def send_gmail_smtp(

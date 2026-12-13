@@ -475,9 +475,16 @@ export const SettingsTab: React.FC = () => {
   const handleTestAtlasGmail = async () => {
     setTestingGmail(true);
     try {
+      // Falls ein neues Passwort eingegeben wurde, zuerst sauber speichern
+      if (atlasGmailAppPw.trim()) {
+        await saveSettings({
+          atlas_gmail_address: atlasGmailAddress.trim(),
+          atlas_gmail_app_password: atlasGmailAppPw.trim(),
+        });
+        setAtlasGmailAppPw("");
+      }
       const res = await api.testGmailConnection({
         gmail_address: atlasGmailAddress.trim() || undefined,
-        app_password: atlasGmailAppPw.trim() || undefined,
       });
       showToast("ok", res.message);
     } catch (err) {
@@ -1072,18 +1079,21 @@ export const SettingsTab: React.FC = () => {
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                Google App-Passwort (16-stellig)
-              </label>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  Google App-Passwort (16-stellig)
+                </label>
+                {settings?.atlas_gmail_app_password_configured && (
+                  <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    Passwort gespeichert ✓
+                  </span>
+                )}
+              </div>
               <input
                 type="password"
                 value={atlasGmailAppPw}
                 onChange={(e) => setAtlasGmailAppPw(e.target.value)}
-                placeholder={
-                  settings?.atlas_gmail_app_password_configured
-                    ? `Gespeichert (${settings.atlas_gmail_app_password_masked})`
-                    : "abcd efgh ijkl mnop"
-                }
+                placeholder="Neues 16-stelliges App-Passwort eingeben"
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 sm:text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
               />
             </div>
