@@ -7,6 +7,7 @@ import logging
 import re
 import smtplib
 import ssl
+import traceback
 from datetime import datetime, timezone
 from email.header import decode_header
 from email.message import EmailMessage
@@ -59,38 +60,16 @@ def _extract_plain_body(msg: email.message.Message) -> str:
 def get_gmail_credentials(db: Session) -> tuple[str, str]:
     raw = get_raw_settings_map(db)
     addr = raw.get("atlas_gmail_address", "").strip()
-    pw = re.sub(r"\s+", "", raw.get("atlas_gmail_app_password", ""))
+    pw = raw.get("atlas_gmail_app_password", "").replace(" ", "").strip()
     return addr, pw
 
 
-def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 20) -> smtplib.SMTP:
-    """
-    Baut eine Gmail-SMTP-Verbindung nach Standard auf:
-    1. Port 587 mit ehlo() -> starttls() -> ehlo() -> login()
-    2. Fallback: Port 465 direkt über SMTP_SSL -> ehlo() -> login()
-    """
-    ctx = ssl.create_default_context()
-    last_exc: Exception | None = None
-
-    try:
-        smtp = smtplib.SMTP("smtp.gmail.com", 587, timeout=timeout)
-        smtp.ehlo()
-        smtp.starttls(context=ctx)
-        smtp.ehlo()
-        smtp.login(addr, pw)
-        return smtp
-    except Exception as exc:
-        last_exc = exc
-
-    try:
-        smtp_ssl = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout, context=ctx)
-        smtp_ssl.ehlo()
-        smtp_ssl.login(addr, pw)
-        return smtp_ssl
-    except Exception as exc:
-        last_exc = exc
-
-    raise last_exc or RuntimeError("SMTP-Verbindung fehlgeschlagen.")
+def _connect_gmail_smtp(addr: str, pw: str, timeout: int = 20) -> smtplib.SMTP_SSL:
+    """Baut eine Gmail-SMTP_SSL-Verbindung direkt über Port 465 auf (ohne starttls)."""
+    smtp_ssl = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=timeout)
+    smtp_ssl.ehlo()
+    smtp_ssl.login(addr, pw)
+    return smtp_ssl
 
 
 def send_gmail_smtp(
@@ -145,7 +124,7 @@ def test_gmail_connection(
 ) -> dict[str, Any]:
     stored_addr, stored_pw = get_gmail_credentials(db)
     addr = (override_addr or stored_addr).strip()
-    pw = re.sub(r"\s+", "", override_pw or stored_pw)
+    pw = (override_pw or stored_pw).replace(" ", "").strip()
 
     if not addr or not pw:
         return {
@@ -153,25 +132,32 @@ def test_gmail_connection(
             "message": "Bitte gib sowohl die Gmail-Adresse als auch das 16-stellige Google App-Passwort ein.",
         }
 
-    # 1. SMTP Login testen (587 STARTTLS + 465 SSL Fallback)
+    # 1. SMTP_SSL Login testen (Port 465)
     try:
         with _connect_gmail_smtp(addr, pw, timeout=15):
             pass
     except Exception as exc:
-        return {"ok": False, "message": f"SMTP-Anmeldung fehlgeschlagen: {exc}"}
+        tb = traceback.format_exc()
+        return {
+            "ok": False,
+            "message": f"SMTP-Anmeldung fehlgeschlagen: {exc}\n\nTraceback:\n{tb}",
+        }
 
-    # 2. IMAP Login testen
+    # 2. IMAP Login testen (Port 993)
     unseen_count = 0
     try:
-        ctx = ssl.create_default_context()
-        with imaplib.IMAP4_SSL("imap.gmail.com", 993, ssl_context=ctx) as imap:
+        with imaplib.IMAP4_SSL("imap.gmail.com", 993) as imap:
             imap.login(addr, pw)
             imap.select("INBOX")
             status, data = imap.search(None, "UNSEEN")
             if status == "OK" and data and data[0]:
                 unseen_count = len(data[0].split())
     except Exception as exc:
-        return {"ok": False, "message": f"IMAP-Posteingang fehlgeschlagen: {exc}"}
+        tb = traceback.format_exc()
+        return {
+            "ok": False,
+            "message": f"IMAP-Posteingang fehlgeschlagen: {exc}\n\nTraceback:\n{tb}",
+        }
 
     return {
         "ok": True,
