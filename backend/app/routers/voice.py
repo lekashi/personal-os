@@ -23,6 +23,7 @@ from ..services.gemini_service import (
     _extract_usage_tokens,
     _translate_sdk_error,
     build_calendar_tools,
+    execute_calendar_tool,
     get_client_and_system_prompt,
     log_api_usage,
     run_generate_with_calendar_tools,
@@ -95,6 +96,30 @@ def _build_voice_tools() -> list[types.Tool]:
                         required=["title", "content"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="web_search",
+                    description="Führt eine Live-Google-Suche (Google Search Grounding) für aktuelle Nachrichten, Spiele, Wetter oder E-Mail-Adressen aus.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "query": types.Schema(type=types.Type.STRING, description="Suchanfrage"),
+                        },
+                        required=["query"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="send_email",
+                    description="Sendet eine echte E-Mail über das Gmail-Konto von Atlas (SMTP).",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "to": types.Schema(type=types.Type.STRING, description="Empfänger E-Mail"),
+                            "subject": types.Schema(type=types.Type.STRING, description="Betreff"),
+                            "body": types.Schema(type=types.Type.STRING, description="E-Mail-Text"),
+                        },
+                        required=["to", "subject", "body"],
+                    ),
+                ),
             ]
         )
     ]
@@ -149,6 +174,10 @@ def _execute_voice_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             db.commit()
             touch_auto_sync(db)
             return {"ok": True, "result": f"Fakt im Langzeitgedächtnis gespeichert: {full_fact}"}
+
+        if name in ("web_search", "send_email"):
+            result_dict, _ = execute_calendar_tool(db, name, args)
+            return result_dict
 
     return {"ok": False, "result": f"Unbekanntes Tool: {name}"}
 
@@ -210,7 +239,9 @@ def post_voice_conversation_turn(
         "- Fasse dich angenehm kompakt (2–5 Sätze), außer der Nutzer bittet ausdrücklich um eine ausführliche Erklärung.\n"
         "- KALENDER-REGEL: Wenn der Nutzer einen Termin eintragen oder eine Erinnerung setzen möchte, "
         "MUSST du `create_calendar_event` aufrufen (inkl. `reminder_minutes`) und darfst niemals einen Eintrag behaupten, "
-        "der nicht erfolgreich in SQLite gespeichert wurde."
+        "der nicht erfolgreich in SQLite gespeichert wurde.\n"
+        "- INTERNET & E-MAIL: Für aktuelle Fragen (z. B. Sportergebnisse, Nachrichten) rufe `web_search` auf. "
+        "Für E-Mails nutze `send_email(to, subject, body)`."
     )
 
     try:

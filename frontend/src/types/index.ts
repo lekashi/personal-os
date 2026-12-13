@@ -132,6 +132,9 @@ export interface AppSettings {
   gdrive_token_expires_at?: string | null;
   ai_name: string;
   ai_voice: string;
+  atlas_gmail_address?: string;
+  atlas_gmail_app_password_configured?: boolean;
+  atlas_gmail_app_password_masked?: string;
   chat_mic_enabled?: boolean;
   preferred_mic_device_id?: string;
   voice_auto_listen?: boolean;
@@ -157,6 +160,9 @@ export interface SettingsUpdatePayload {
   gdrive_folder_id?: string;
   ai_name?: string;
   ai_voice?: string;
+  atlas_gmail_address?: string;
+  atlas_gmail_app_password?: string;
+  clear_atlas_gmail_app_password?: boolean;
   chat_mic_enabled?: boolean;
   preferred_mic_device_id?: string;
   voice_auto_listen?: boolean;
@@ -410,6 +416,20 @@ export interface KnowledgeGraphEdge {
   source: string;
   target: string;
   label: string;
+}
+
+export interface EmailNotificationItem {
+  id: string;
+  imap_uid: string;
+  sender: string;
+  subject: string;
+  snippet: string;
+  summary: string;
+  notified_ui: boolean;
+  announced_voice: boolean;
+  is_read: boolean;
+  received_at: string;
+  created_at: string;
 }
 
 export interface ApiUsageStats {

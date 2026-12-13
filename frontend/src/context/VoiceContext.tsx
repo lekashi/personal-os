@@ -75,7 +75,7 @@ interface VoiceContextValue {
 const VoiceContext = createContext<VoiceContextValue | undefined>(undefined);
 
 export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { settings, refreshStatus, bumpCalendarRefresh } = useApp();
+  const { activeTab, settings, refreshStatus, bumpCalendarRefresh } = useApp();
 
   const [status, setStatus] = useState<VoiceStatus>("ready");
   const [micActive, setMicActive] = useState<boolean>(false);
@@ -106,7 +106,14 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const micActiveRef = useRef<boolean>(false);
   const mutedRef = useRef<boolean>(false);
+  const statusRef = useRef<VoiceStatus>("ready");
+  const autoStartAttemptedRef = useRef<boolean>(false);
+  const announcedEmailIdsRef = useRef<Set<string>>(new Set());
   const turnsRef = useRef<VoiceTurnLog[]>([]);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
   const voiceModelModeRef = useRef<VoiceModelMode>("fast");
   const stagedFilesRef = useRef<StagedVoiceFile[]>([]);
 
@@ -525,9 +532,7 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       micStreamRef.current = stream;
       startLevelMeter(stream);
     } catch {
-      setErrorMsg(
-        "Mikrofon-Berechtigung fehlt oder blockiert. Prüfe ‚Einstellungen → Mikrofon & Sprache‘."
-      );
+      // Beim automatischen Start ohne User-Interaktion ruhig zurückfallen statt harten Fehler zu zeigen
       micActiveRef.current = false;
       setMicActive(false);
       setStatus("ready");
@@ -732,6 +737,76 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     },
     [bumpCalendarRefresh, refreshStatus, speakGermanReply, startHandsFreeListenCycle]
   );
+
+  // 1. Auto-Start des Mikrofons beim Laden der Home-Ansicht
+  useEffect(() => {
+    if (activeTab !== "home" || autoStartAttemptedRef.current) return;
+    autoStartAttemptedRef.current = true;
+    const sec = checkMicrophoneSecureContext();
+    if (!sec.ok) return;
+
+    micActiveRef.current = true;
+    setMicActive(true);
+    setIsMuted(false);
+    mutedRef.current = false;
+    void startHandsFreeListenCycle();
+  }, [activeTab, startHandsFreeListenCycle]);
+
+  // 2. Proaktive Sprachansage neuer E-Mails im laufenden Voice-Gespräch
+  useEffect(() => {
+    if (!micActive) return;
+
+    const checkAndAnnounceEmails = async () => {
+      // Nicht unterbrechen, während Nutzer aktiv spricht oder Atlas denkt/spricht
+      if (!micActiveRef.current || mutedRef.current) return;
+      if (statusRef.current === "thinking" || statusRef.current === "speaking") return;
+      if (interimText.trim().length > 0) return;
+
+      try {
+        const unread = await api.getUnreadEmails(false);
+        const pending = unread.find(
+          (e) => !e.announced_voice && !announcedEmailIdsRef.current.has(e.id)
+        );
+        if (!pending) return;
+
+        announcedEmailIdsRef.current.add(pending.id);
+        void api.markEmailVoiceAnnounced(pending.id).catch(() => undefined);
+
+        const announcement = `Übrigens, ich habe gerade eine neue E-Mail von ${pending.sender} zum Thema ${pending.subject} bekommen. ${pending.summary}`;
+        setTurns((prev) => [
+          ...prev.slice(-14),
+          { id: `em_${pending.id}`, role: "model", text: announcement },
+        ]);
+
+        releaseMic();
+        speakGermanReply(
+          announcement,
+          () => {
+            if (micActiveRef.current && !mutedRef.current) {
+              void startHandsFreeListenCycle();
+            } else {
+              setStatus("ready");
+            }
+          },
+          () => {
+            if (micActiveRef.current && !mutedRef.current) {
+              void startHandsFreeListenCycle();
+            } else {
+              setStatus("ready");
+            }
+          }
+        );
+      } catch {
+        // ignore offline
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void checkAndAnnounceEmails();
+    }, 15_000);
+
+    return () => window.clearInterval(timer);
+  }, [interimText, micActive, releaseMic, speakGermanReply, startHandsFreeListenCycle]);
 
   const toggleHandsFreeMic = useCallback(() => {
     if (micActiveRef.current) {

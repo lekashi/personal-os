@@ -13,6 +13,7 @@ import {
   Link2,
   Loader2,
   LogOut,
+  Mail,
   Mic,
   Moon,
   RefreshCw,
@@ -85,6 +86,12 @@ export const SettingsTab: React.FC = () => {
   const [gdriveFolderId, setGdriveFolderId] = useState<string>("PersonalOS_Sync");
   const [aiName, setAiName] = useState<string>("Atlas");
   const [aiVoice, setAiVoice] = useState<string>("Puck");
+
+  // Atlas E-Mail-Konto (Gmail App-Passwort)
+  const [atlasGmailAddress, setAtlasGmailAddress] = useState<string>("");
+  const [atlasGmailAppPw, setAtlasGmailAppPw] = useState<string>("");
+  const [testingGmail, setTestingGmail] = useState<boolean>(false);
+  const [savingGmail, setSavingGmail] = useState<boolean>(false);
 
   // Google Drive Status & Sync-Bericht
   const [driveStatus, setDriveStatus] = useState<DriveStatus | null>(null);
@@ -163,6 +170,9 @@ export const SettingsTab: React.FC = () => {
     setGdriveFolderId(settings.gdrive_folder_id || "PersonalOS_Sync");
     setAiName(settings.ai_name);
     setAiVoice(settings.ai_voice);
+    if (settings.atlas_gmail_address !== undefined) {
+      setAtlasGmailAddress(settings.atlas_gmail_address);
+    }
     setAutoBackupEnabled(settings.auto_backup_enabled);
     setAutoBackupTime(settings.auto_backup_time);
     if (settings.chat_mic_enabled !== undefined) {
@@ -443,6 +453,40 @@ export const SettingsTab: React.FC = () => {
       showToast("err", err instanceof ApiError ? err.message : "Backup fehlgeschlagen.");
     } finally {
       setCreatingBackup(false);
+    }
+  };
+
+  const handleSaveAtlasGmail = async () => {
+    setSavingGmail(true);
+    try {
+      await saveSettings({
+        atlas_gmail_address: atlasGmailAddress.trim(),
+        atlas_gmail_app_password: atlasGmailAppPw.trim() || undefined,
+      });
+      setAtlasGmailAppPw("");
+      showToast("ok", "Atlas Gmail-Zugangsdaten gespeichert.");
+    } catch (err) {
+      showToast("err", err instanceof ApiError ? err.message : "Speichern fehlgeschlagen.");
+    } finally {
+      setSavingGmail(false);
+    }
+  };
+
+  const handleTestAtlasGmail = async () => {
+    setTestingGmail(true);
+    try {
+      const res = await api.testGmailConnection({
+        gmail_address: atlasGmailAddress.trim() || undefined,
+        app_password: atlasGmailAppPw.trim() || undefined,
+      });
+      showToast("ok", res.message);
+    } catch (err) {
+      showToast(
+        "err",
+        err instanceof ApiError ? err.message : "Gmail-Verbindungstest fehlgeschlagen."
+      );
+    } finally {
+      setTestingGmail(false);
     }
   };
 
@@ -978,6 +1022,106 @@ export const SettingsTab: React.FC = () => {
                 <span>API, Drive & Stimme speichern</span>
               </button>
             </div>
+          </div>
+        </section>
+
+        {/* ==================== 2B. ATLAS E-MAIL-KONTO (GMAIL) ==================== */}
+        <section
+          id="settings-sec-gmail"
+          className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-zinc-800">
+            <div className="flex items-center gap-2.5">
+              <Mail className="h-5 w-5 text-indigo-500" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+                  Atlas E-Mail-Konto (Gmail)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  Eigenes Gmail-Konto für selbstständigen SMTP-Versand & automatische IMAP-Posteingangs-Überwachung
+                </p>
+              </div>
+            </div>
+
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
+                settings?.atlas_gmail_address && settings?.atlas_gmail_app_password_configured
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "bg-slate-200/80 text-slate-600 dark:bg-zinc-800 dark:text-zinc-400"
+              }`}
+            >
+              <Mail className="h-3.5 w-3.5" />
+              {settings?.atlas_gmail_address && settings?.atlas_gmail_app_password_configured
+                ? `Aktiv (${settings.atlas_gmail_address})`
+                : "Noch nicht eingerichtet"}
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                Gmail-Adresse des Agenten
+              </label>
+              <input
+                type="email"
+                value={atlasGmailAddress}
+                onChange={(e) => setAtlasGmailAddress(e.target.value)}
+                placeholder="atlas.deinname@gmail.com"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 sm:text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                Google App-Passwort (16-stellig)
+              </label>
+              <input
+                type="password"
+                value={atlasGmailAppPw}
+                onChange={(e) => setAtlasGmailAppPw(e.target.value)}
+                placeholder={
+                  settings?.atlas_gmail_app_password_configured
+                    ? `Gespeichert (${settings.atlas_gmail_app_password_masked})`
+                    : "abcd efgh ijkl mnop"
+                }
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 sm:text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+              />
+            </div>
+          </div>
+
+          <p className="mt-2 text-[11px] text-slate-500 dark:text-zinc-400">
+            Hinweis: Google erfordert für SMTP/IMAP ein 16-stelliges{" "}
+            <strong>App-Passwort</strong> aus dem Google-Konto (Sicherheit → 2-Faktor-Authentifizierung → App-Passwörter).
+          </p>
+
+          <div className="mt-4 flex flex-wrap justify-end gap-2">
+            <button
+              type="button"
+              disabled={testingGmail}
+              onClick={() => void handleTestAtlasGmail()}
+              className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
+            >
+              {testingGmail ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Mail className="h-3.5 w-3.5 text-indigo-500" />
+              )}
+              <span>Verbindung testen</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={savingGmail}
+              onClick={() => void handleSaveAtlasGmail()}
+              className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:opacity-50"
+            >
+              {savingGmail ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5" />
+              )}
+              <span>Gmail-Konto speichern</span>
+            </button>
           </div>
         </section>
 

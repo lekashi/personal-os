@@ -24,6 +24,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "gdrive_user_email": "",
     "ai_name": "Atlas",
     "ai_voice": "Puck",
+    "atlas_gmail_address": "",
+    "atlas_gmail_app_password": "",
     "chat_mic_enabled": "true",
     "preferred_mic_device_id": "",
     "voice_auto_listen": "true",
@@ -155,6 +157,13 @@ def build_settings_response(db: Session) -> SettingsResponse:
         gdrive_token_expires_at=raw.get("gdrive_token_expires_at") or None,
         ai_name=raw.get("ai_name") or "Atlas",
         ai_voice=raw.get("ai_voice") or "Puck",
+        atlas_gmail_address=raw.get("atlas_gmail_address", ""),
+        atlas_gmail_app_password_configured=bool(
+            raw.get("atlas_gmail_app_password", "").strip()
+        ),
+        atlas_gmail_app_password_masked=mask_api_key(
+            raw.get("atlas_gmail_app_password", "")
+        ),
         chat_mic_enabled=raw.get("chat_mic_enabled", "true").lower() == "true",
         preferred_mic_device_id=raw.get("preferred_mic_device_id", ""),
         voice_auto_listen=raw.get("voice_auto_listen", "true").lower() == "true",
@@ -196,6 +205,21 @@ def update_settings(db: Session, payload: SettingsUpdateRequest) -> SettingsResp
         set_setting(db, "ai_name", payload.ai_name.strip() or "Atlas", commit=False)
     if payload.ai_voice is not None:
         set_setting(db, "ai_voice", payload.ai_voice.strip() or "Puck", commit=False)
+    if payload.atlas_gmail_address is not None:
+        set_setting(
+            db,
+            "atlas_gmail_address",
+            payload.atlas_gmail_address.strip(),
+            commit=False,
+        )
+    if payload.clear_atlas_gmail_app_password:
+        set_setting(db, "atlas_gmail_app_password", "", commit=False)
+    elif (
+        payload.atlas_gmail_app_password is not None
+        and payload.atlas_gmail_app_password.strip()
+    ):
+        clean_pw = payload.atlas_gmail_app_password.replace(" ", "").strip()
+        set_setting(db, "atlas_gmail_app_password", clean_pw, commit=False)
     if payload.chat_mic_enabled is not None:
         set_setting(
             db,

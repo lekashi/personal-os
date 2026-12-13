@@ -22,6 +22,7 @@ from .drive_service import (
     drive_read_file_sync,
     drive_search_files_sync,
 )
+from .email_service import get_gmail_credentials, send_gmail_smtp
 from .memory_service import get_memory_context
 from .settings_service import (
     get_raw_settings_map,
@@ -39,7 +40,11 @@ class GeminiServiceError(Exception):
         self.code = code
 
 
-def build_default_system_instruction(ai_name: str, drive_connected: bool = False) -> str:
+def build_default_system_instruction(
+    ai_name: str,
+    drive_connected: bool = False,
+    gmail_address: str = "",
+) -> str:
     now_local = datetime.now(APP_TZ)
     weekdays = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
     wd = weekdays[now_local.weekday()]
@@ -48,18 +53,24 @@ def build_default_system_instruction(ai_name: str, drive_connected: bool = False
         if drive_connected
         else "GOOGLE DRIVE: Aktuell nicht verbunden."
     )
+    email_hint = (
+        f"EIGENES GMAIL-KONTO ({gmail_address}): VERBUNDEN. Du kannst mit `send_email(to, subject, body)` selbstständig E-Mails versenden. "
+        "Falls der Nutzer einen Ort/ein Unternehmen nennt (z. B. ‚Bowling-Arena‘), suche die offizielle E-Mail-Adresse zuerst per `web_search` heraus."
+        if gmail_address
+        else "EIGENES GMAIL-KONTO: Noch nicht konfiguriert."
+    )
     return (
         f"Du bist {ai_name}, der intelligente Assistent im persönlichen ‚Personal OS‘ des Nutzers. "
-        f"Aktuelle lokale Systemzeit & Datum: {wd}, {now_local.strftime('%Y-%m-%d')} ({now_local.strftime('%d.%m.%Y')}), "
+        f"Aktuelle lokale Systemzeit & Datum (Europe/Berlin): {wd}, {now_local.strftime('%Y-%m-%d')} ({now_local.strftime('%d.%m.%Y')}), "
         f"{now_local.strftime('%H:%M')} Uhr. "
         "Antworte präzise, strukturiert, hilfreich und standardmäßig auf Deutsch (sofern nicht anders gewünscht). "
         "Nutze übersichtliches Markdown für Code, Listen und Hervorhebungen. "
-        "LIVE-INTERNET: Nutze das Tool `web_search` (Google Search Grounding) für aktuelle Nachrichten, heutige Ereignisse, Wetter oder Fakten aus dem Internet. "
-        f"{drive_hint} "
+        "LIVE-INTERNET: Nutze das Tool `web_search` (Google Search Grounding) für aktuelle Nachrichten, Spielpläne, heutige Ereignisse, Wetter oder Fakten aus dem Internet. "
+        f"{drive_hint} {email_hint} "
         "WICHTIGE KALENDER-REGEL: Du hast direkten Datenbank-Zugriff über die Tools `create_calendar_event` und `list_calendar_events`. "
         "Wenn der Nutzer dich bittet, einen Termin oder eine Erinnerung einzutragen, MUSST du das Tool `create_calendar_event` "
         "tatsächlich aufrufen (inkl. `reminder_minutes`, wenn eine Erinnerung gewünscht ist). "
-        "Behaupte NIEMALS, einen Termin eingetragen zu haben, wenn der Tool-Aufruf nicht wirklich erfolgreich (`ok: true`) war."
+        "Behaupte NIEMALS, einen Termin eingetragen oder eine E-Mail gesendet zu haben, wenn der Tool-Aufruf nicht wirklich erfolgreich (`ok: true`) war."
     )
 
 
@@ -183,6 +194,31 @@ def build_calendar_tools() -> list[types.Tool]:
                         required=["filename", "content"],
                     ),
                 ),
+                types.FunctionDeclaration(
+                    name="send_email",
+                    description=(
+                        "Sendet eine echte E-Mail über das eigene Gmail-Konto von Atlas (SMTP). "
+                        "Wenn die Empfänger-Adresse unbekannt ist, suche sie zuerst mit `web_search`."
+                    ),
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "to": types.Schema(
+                                type=types.Type.STRING,
+                                description="Empfänger E-Mail-Adresse",
+                            ),
+                            "subject": types.Schema(
+                                type=types.Type.STRING,
+                                description="Betreff der E-Mail",
+                            ),
+                            "body": types.Schema(
+                                type=types.Type.STRING,
+                                description="Vollständiger höflicher E-Mail-Text auf Deutsch",
+                            ),
+                        },
+                        required=["to", "subject", "body"],
+                    ),
+                ),
             ]
         )
     ]
@@ -281,20 +317,50 @@ def execute_calendar_tool(db: Session, name: str, args: dict[str, Any]) -> tuple
         api_key, _ = resolve_gemini_api_key(db)
         if not api_key:
             return {"ok": False, "error": "Kein Gemini API Key konfiguriert."}, False
-        try:
-            search_client = genai.Client(api_key=api_key)
-            today_str = datetime.now(APP_TZ).strftime("%d.%m.%Y")
-            sr = search_client.models.generate_content(
-                model=DEFAULT_GEMINI_MODEL,
-                contents=f"Heutiges Datum: {today_str}. Recherchiere aktuell im Web: {query}",
-                config=types.GenerateContentConfig(
-                    tools=[types.Tool(google_search=types.GoogleSearch())],
-                    temperature=0.2,
-                ),
-            )
-            return {"ok": True, "query": query, "summary": (sr.text or "").strip()}, False
-        except Exception as exc:
-            return {"ok": False, "error": f"Google-Suche fehlgeschlagen: {exc}"}, False
+        search_client = genai.Client(api_key=api_key)
+        today_str = datetime.now(APP_TZ).strftime("%d.%m.%Y (%A), %H:%M Uhr (Europe/Berlin)")
+        search_prompt = (
+            f"Aktuelles Datum und Uhrzeit: {today_str}.\n"
+            f"Recherchiere aktuell und faktenbasiert über Google Search: {query}"
+        )
+        # Korrekte Grounding-Syntax tools=[{"google_search": {}}] mit Modell-Fallback
+        last_err = ""
+        for search_model in ("gemini-2.5-flash", "gemini-3.5-flash", DEFAULT_GEMINI_MODEL):
+            try:
+                sr = search_client.models.generate_content(
+                    model=search_model,
+                    contents=search_prompt,
+                    config={
+                        "tools": [{"google_search": {}}],
+                        "temperature": 0.2,
+                    },
+                )
+                txt = (sr.text or "").strip()
+                if txt:
+                    return {
+                        "ok": True,
+                        "model": search_model,
+                        "query": query,
+                        "summary": txt,
+                    }, False
+            except Exception as exc:
+                last_err = str(exc)
+                continue
+        return {
+            "ok": False,
+            "error": f"Live-Websuche derzeit nicht verfügbar ({last_err}).",
+        }, False
+
+    if name == "send_email":
+        return (
+            send_gmail_smtp(
+                db,
+                to=str(args.get("to") or ""),
+                subject=str(args.get("subject") or ""),
+                body=str(args.get("body") or ""),
+            ),
+            False,
+        )
 
     if name == "search_google_drive":
         return (
@@ -450,8 +516,11 @@ def get_client_and_system_prompt(
     raw_settings = get_raw_settings_map(db)
     ai_name = raw_settings.get("ai_name") or "Atlas"
     drive_ok = is_gdrive_token_active(raw_settings)
+    gmail_addr, gmail_pw = get_gmail_credentials(db)
     sys_instruction = (custom_system_prompt or "").strip() or build_default_system_instruction(
-        ai_name, drive_connected=drive_ok
+        ai_name,
+        drive_connected=drive_ok,
+        gmail_address=gmail_addr if (gmail_addr and gmail_pw) else "",
     )
     if include_memory:
         mem_block = get_memory_context(db)

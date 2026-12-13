@@ -31,6 +31,9 @@ class SettingsResponse(BaseModel):
     gdrive_token_expires_at: str | None = None
     ai_name: str = "Atlas"
     ai_voice: str = "Puck"
+    atlas_gmail_address: str = ""
+    atlas_gmail_app_password_configured: bool = False
+    atlas_gmail_app_password_masked: str = ""
     chat_mic_enabled: bool = True
     preferred_mic_device_id: str = ""
     voice_auto_listen: bool = True
@@ -56,6 +59,9 @@ class SettingsUpdateRequest(BaseModel):
     gdrive_folder_id: str | None = None
     ai_name: str | None = None
     ai_voice: str | None = None
+    atlas_gmail_address: str | None = None
+    atlas_gmail_app_password: str | None = None
+    clear_atlas_gmail_app_password: bool = False
     chat_mic_enabled: bool | None = None
     preferred_mic_device_id: str | None = None
     voice_auto_listen: bool | None = None
@@ -576,6 +582,33 @@ class VoiceTurnResponse(BaseModel):
     output_tokens: int = 0
     estimated_cost_eur: float = 0.0
     calendar_updated: bool = False
+
+
+class EmailNotificationOut(BaseModel):
+    id: str
+    imap_uid: str
+    sender: str
+    subject: str
+    snippet: str
+    summary: str
+    notified_ui: bool
+    announced_voice: bool
+    is_read: bool
+    received_at: datetime
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EmailReplyRequest(BaseModel):
+    to: str = Field(..., min_length=3)
+    subject: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1)
+
+
+class EmailTestRequest(BaseModel):
+    gmail_address: str | None = None
+    app_password: str | None = None
 
 
 class VoiceAudioTurnResponse(BaseModel):

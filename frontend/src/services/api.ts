@@ -12,6 +12,7 @@ import type {
   DailyQuizStats,
   DriveStatus,
   DriveSyncReport,
+  EmailNotificationItem,
   ExamSubmission,
   FormulaItem,
   FormulaVariable,
@@ -165,6 +166,46 @@ export const api = {
 
   syncGoogleDriveNow: (): Promise<DriveSyncReport> =>
     requestJson<DriveSyncReport>("/api/drive/sync", { method: "POST" }),
+
+  // Atlas Gmail-Konto & Live-Posteingang
+  testGmailConnection: (params?: {
+    gmail_address?: string;
+    app_password?: string;
+  }): Promise<{ ok: boolean; email: string; unseen_count: number; message: string }> =>
+    requestJson("/api/email/test", {
+      method: "POST",
+      body: JSON.stringify(params || {}),
+    }),
+
+  getUnreadEmails: (includeRecent = false): Promise<EmailNotificationItem[]> =>
+    requestJson<EmailNotificationItem[]>(
+      `/api/email/unread?include_recent=${includeRecent}`
+    ),
+
+  pollEmailsNow: (): Promise<EmailNotificationItem[]> =>
+    requestJson<EmailNotificationItem[]>("/api/email/poll", { method: "POST" }),
+
+  sendEmailReply: (payload: {
+    to: string;
+    subject: string;
+    body: string;
+  }): Promise<{ ok: boolean; to: string; subject: string }> =>
+    requestJson("/api/email/reply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  markEmailUiNotified: (emailId: string): Promise<EmailNotificationItem> =>
+    requestJson<EmailNotificationItem>(
+      `/api/email/${encodeURIComponent(emailId)}/mark-ui-notified`,
+      { method: "POST" }
+    ),
+
+  markEmailVoiceAnnounced: (emailId: string): Promise<EmailNotificationItem> =>
+    requestJson<EmailNotificationItem>(
+      `/api/email/${encodeURIComponent(emailId)}/mark-voice-announced`,
+      { method: "POST" }
+    ),
 
   // Settings
   getSettings: (): Promise<AppSettings> => requestJson<AppSettings>("/api/settings"),

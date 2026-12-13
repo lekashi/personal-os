@@ -3,6 +3,7 @@ import { AppProvider, useApp } from "./context/AppContext";
 import { VoiceProvider } from "./context/VoiceContext";
 import { BottomStatusBar } from "./components/layout/BottomStatusBar";
 import { BrightnessLayer } from "./components/layout/BrightnessLayer";
+import { EmailNotificationWatcher } from "./components/layout/EmailNotificationWatcher";
 import { MiniVoiceBar } from "./components/layout/MiniVoiceBar";
 import { ReminderWatcher } from "./components/layout/ReminderWatcher";
 import { Sidebar } from "./components/layout/Sidebar";
@@ -55,6 +56,7 @@ const MasterShell: React.FC = () => {
         <MiniVoiceBar />
         <BottomStatusBar />
         <ReminderWatcher />
+        <EmailNotificationWatcher />
       </div>
     </BrightnessLayer>
   );

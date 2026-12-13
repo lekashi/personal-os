@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from ..config import APP_TZ
 from ..models import LectureSession, MemoryItem, QuizCard, StudyCourse, StudyExam
 from .calendar_service import list_occurrences_in_range
+from .email_service import get_gmail_credentials
 from .memory_service import get_memory_context
 from .settings_service import get_raw_settings_map, is_gdrive_token_active
 
@@ -146,11 +147,19 @@ def format_context_prompt_block(db: Session) -> str:
         else "GOOGLE DRIVE STATUS: Aktuell nicht verbunden."
     )
 
+    gmail_addr, gmail_pw = get_gmail_credentials(db)
+    gmail_line = (
+        f"ATLAS GMAIL-KONTO: VERBUNDEN ({gmail_addr}). Nutze `send_email(to, subject, body)` für E-Mail-Versand."
+        if (gmail_addr and gmail_pw)
+        else "ATLAS GMAIL-KONTO: Noch nicht konfiguriert."
+    )
+
     lines = [
         f"SYSTEM-IDENTITÄT: Du bist {ai_name}, der persönliche KI-Assistent im ‚Personal OS‘ des Nutzers.",
-        f"AKTUELLE SYSTEMZEIT & DATUM: {h['weekday_de']}, {h['date_iso']}, {h['time_hm']} Uhr.",
+        f"AKTUELLE SYSTEMZEIT & DATUM (Europe/Berlin): {h['weekday_de']}, {h['date_iso']}, {h['time_hm']} Uhr.",
         drive_status_line,
-        "INTERNET-SUCHE: Für aktuelle Nachrichten, Wetter, Ereignisse oder Live-Infos nutze das Tool `web_search` (Google Search Grounding).",
+        gmail_line,
+        "INTERNET-SUCHE: Für aktuelle Nachrichten, Spielpläne, Wetter, E-Mail-Adressen oder Live-Infos nutze das Tool `web_search` (Google Search Grounding).",
         "",
         "=== HEUTIGE TERMINE & VORLESUNGEN (Externer/Sync-Kalender) ===",
     ]
