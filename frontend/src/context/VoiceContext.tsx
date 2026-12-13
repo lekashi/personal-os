@@ -15,9 +15,11 @@ import {
   getSpeechRecognitionCtor,
   selectBestGermanVoice,
 } from "../services/microphone";
+import type { ChatAttachmentPayload } from "../types";
 import { useApp } from "./AppContext";
 
 export type VoiceStatus = "ready" | "listening" | "thinking" | "speaking";
+export type VoiceModelMode = "fast" | "deep";
 
 export interface VoiceTurnLog {
   id: string;
@@ -25,10 +27,36 @@ export interface VoiceTurnLog {
   text: string;
 }
 
+export interface StagedVoiceFile {
+  id: string;
+  file: File;
+  previewUrl?: string;
+}
+
+const SILENCE_TIMEOUT_MS = 2000; // 2,0 Sekunden Stille-Schwelle vor dem Absenden
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Datei ${file.name} konnte nicht gelesen werden.`));
+    reader.readAsDataURL(file);
+  });
+}
+
 interface VoiceContextValue {
   status: VoiceStatus;
   micActive: boolean;
   isMuted: boolean;
+  voiceModelMode: VoiceModelMode;
+  setVoiceModelMode: (mode: VoiceModelMode) => void;
+  stagedFiles: StagedVoiceFile[];
+  addVoiceFiles: (files: FileList | null) => void;
+  removeVoiceFile: (id: string) => void;
   useAudioFallback: boolean;
   setUseAudioFallback: (val: boolean) => void;
   isRecordingFallback: boolean;
@@ -52,6 +80,8 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [status, setStatus] = useState<VoiceStatus>("ready");
   const [micActive, setMicActive] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [voiceModelMode, setVoiceModelMode] = useState<VoiceModelMode>("fast");
+  const [stagedFiles, setStagedFiles] = useState<StagedVoiceFile[]>([]);
   const [useAudioFallback, setUseAudioFallback] = useState<boolean>(
     () => !getSpeechRecognitionCtor()
   );
@@ -63,15 +93,22 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [activeVoiceLabel, setActiveVoiceLabel] = useState<string>("Deutsch");
 
   const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
+  const silenceTimerRef = useRef<number | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const micStreamRef = useRef<MediaStream | null>(null);
   const levelCtxRef = useRef<AudioContext | null>(null);
   const levelTimerRef = useRef<number | null>(null);
+  const bargeInStreamRef = useRef<MediaStream | null>(null);
+  const bargeInCtxRef = useRef<AudioContext | null>(null);
+  const bargeInTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
   const micActiveRef = useRef<boolean>(false);
   const mutedRef = useRef<boolean>(false);
   const turnsRef = useRef<VoiceTurnLog[]>([]);
+  const voiceModelModeRef = useRef<VoiceModelMode>("fast");
+  const stagedFilesRef = useRef<StagedVoiceFile[]>([]);
 
   useEffect(() => {
     turnsRef.current = turns;
@@ -80,6 +117,14 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     mutedRef.current = isMuted;
   }, [isMuted]);
+
+  useEffect(() => {
+    voiceModelModeRef.current = voiceModelMode;
+  }, [voiceModelMode]);
+
+  useEffect(() => {
+    stagedFilesRef.current = stagedFiles;
+  }, [stagedFiles]);
 
   useEffect(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
@@ -92,6 +137,54 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => {
       window.speechSynthesis.onvoiceschanged = null;
     };
+  }, []);
+
+  const addVoiceFiles = useCallback((files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: StagedVoiceFile[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f.size > 25 * 1024 * 1024) {
+        setErrorMsg(`Datei „${f.name}“ überschreitet das 25-MB-Limit.`);
+        continue;
+      }
+      added.push({
+        id: `${Date.now()}_${i}_${f.name}`,
+        file: f,
+        previewUrl: f.type.startsWith("image/") ? URL.createObjectURL(f) : undefined,
+      });
+    }
+    setStagedFiles((prev) => [...prev, ...added]);
+  }, []);
+
+  const removeVoiceFile = useCallback((id: string) => {
+    setStagedFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((f) => f.id !== id);
+    });
+  }, []);
+
+  const clearSilenceTimer = useCallback(() => {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }, []);
+
+  const stopBargeInMonitor = useCallback(() => {
+    if (bargeInTimerRef.current !== null) {
+      window.clearInterval(bargeInTimerRef.current);
+      bargeInTimerRef.current = null;
+    }
+    if (bargeInCtxRef.current) {
+      void bargeInCtxRef.current.close().catch(() => undefined);
+      bargeInCtxRef.current = null;
+    }
+    if (bargeInStreamRef.current) {
+      bargeInStreamRef.current.getTracks().forEach((t) => t.stop());
+      bargeInStreamRef.current = null;
+    }
   }, []);
 
   const stopLevelMeter = useCallback(() => {
@@ -143,7 +236,9 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const releaseMic = useCallback(() => {
+    clearSilenceTimer();
     stopLevelMeter();
+    stopBargeInMonitor();
     try {
       recognitionRef.current?.abort();
     } catch {
@@ -162,7 +257,7 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     micStreamRef.current?.getTracks().forEach((t) => t.stop());
     micStreamRef.current = null;
     setInterimText("");
-  }, [stopLevelMeter]);
+  }, [clearSilenceTimer, stopBargeInMonitor, stopLevelMeter]);
 
   const stopAll = useCallback(() => {
     micActiveRef.current = false;
@@ -183,40 +278,118 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [stopAll]);
 
-  const speakGermanReply = useCallback((text: string, onFinished: () => void) => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      onFinished();
-      return;
-    }
+  // Echte Barge-In-Überwachung: Erkennt, wenn der Nutzer während TTS anfängt zu sprechen
+  const startBargeInMonitor = useCallback(
+    async (onUserInterrupted: () => void) => {
+      stopBargeInMonitor();
+      if (!micActiveRef.current || mutedRef.current) return;
+      const sec = checkMicrophoneSecureContext();
+      if (!sec.ok) return;
 
-    window.speechSynthesis.cancel();
-    const cleanSpeech = text
-      .replace(/```[\s\S]*?```/g, " Code-Ausschnitt. ")
-      .replace(/[*#_`~]/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
+      const preferredDeviceId = settings?.preferred_mic_device_id || getCachedMicDeviceId();
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...(preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : {}),
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        bargeInStreamRef.current = stream;
 
-    if (!cleanSpeech) {
-      onFinished();
-      return;
-    }
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        bargeInCtxRef.current = ctx;
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const data = new Uint8Array(analyser.frequencyBinCount);
 
-    const utter = new SpeechSynthesisUtterance(cleanSpeech);
-    utter.lang = "de-DE";
-    utter.rate = 1.02;
-    utter.pitch = 1.0;
+        let consecutiveHits = 0;
+        bargeInTimerRef.current = window.setInterval(() => {
+          if (!micActiveRef.current || mutedRef.current) return;
+          analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = (data[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / data.length);
+          // Schwelle gegen leichte Lautsprecher-Echos (3 aufeinanderfolgende Frames ≈ 240ms)
+          if (rms > 0.085) {
+            consecutiveHits += 1;
+            if (consecutiveHits >= 3) {
+              stopBargeInMonitor();
+              onUserInterrupted();
+            }
+          } else {
+            consecutiveHits = 0;
+          }
+        }, 80);
+      } catch {
+        // Barge-In optional, falls Mikrofon gesperrt
+      }
+    },
+    [settings?.preferred_mic_device_id, stopBargeInMonitor]
+  );
 
-    const bestDe = selectBestGermanVoice();
-    if (bestDe) {
-      utter.voice = bestDe;
-      utter.lang = bestDe.lang || "de-DE";
-    }
+  const speakGermanReply = useCallback(
+    (text: string, onFinished: () => void, onBargeIn?: () => void) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        onFinished();
+        return;
+      }
 
-    setStatus("speaking");
-    utter.onend = () => onFinished();
-    utter.onerror = () => onFinished();
-    window.speechSynthesis.speak(utter);
-  }, []);
+      window.speechSynthesis.cancel();
+      const cleanSpeech = text
+        .replace(/```[\s\S]*?```/g, " Code-Ausschnitt. ")
+        .replace(/[*#_`~]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (!cleanSpeech) {
+        onFinished();
+        return;
+      }
+
+      let finished = false;
+      const doneOnce = (cb: () => void) => {
+        if (finished) return;
+        finished = true;
+        stopBargeInMonitor();
+        cb();
+      };
+
+      const utter = new SpeechSynthesisUtterance(cleanSpeech);
+      utter.lang = "de-DE";
+      utter.rate = 1.02;
+      utter.pitch = 1.0;
+
+      const bestDe = selectBestGermanVoice();
+      if (bestDe) {
+        utter.voice = bestDe;
+        utter.lang = bestDe.lang || "de-DE";
+      }
+
+      setStatus("speaking");
+      utter.onend = () => doneOnce(onFinished);
+      utter.onerror = () => doneOnce(onFinished);
+      window.speechSynthesis.speak(utter);
+
+      if (onBargeIn && micActiveRef.current && !mutedRef.current) {
+        void startBargeInMonitor(() => {
+          window.speechSynthesis.cancel();
+          doneOnce(onBargeIn);
+        });
+      }
+    },
+    [startBargeInMonitor, stopBargeInMonitor]
+  );
 
   const startAudioFallbackRecording = useCallback(async () => {
     const sec = checkMicrophoneSecureContext();
@@ -337,11 +510,17 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     setErrorMsg("");
     setInterimText("");
+    clearSilenceTimer();
 
     const preferredDeviceId = settings?.preferred_mic_device_id || getCachedMicDeviceId();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : true,
+        audio: {
+          ...(preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : {}),
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
       });
       micStreamRef.current = stream;
       startLevelMeter(stream);
@@ -357,10 +536,28 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const rec = new SpeechCtor();
     rec.lang = "de-DE";
-    rec.continuous = false;
+    // Continuous + 2,0s Stille-Timer verhindert vorzeitiges Abschneiden beim Nachdenken
+    rec.continuous = true;
     rec.interimResults = true;
 
     let capturedFinal = "";
+    let latestInterim = "";
+    let finalizedBySilence = false;
+
+    const armSilenceTimer = () => {
+      clearSilenceTimer();
+      silenceTimerRef.current = window.setTimeout(() => {
+        const combined = `${capturedFinal} ${latestInterim}`.trim();
+        if (combined) {
+          finalizedBySilence = true;
+          try {
+            rec.stop();
+          } catch {
+            // ignore
+          }
+        }
+      }, SILENCE_TIMEOUT_MS);
+    };
 
     rec.onresult = (ev) => {
       if (mutedRef.current) return;
@@ -369,11 +566,13 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       for (let i = ev.resultIndex; i < ev.results.length; i++) {
         const res = ev.results[i];
         const txt = res[0]?.transcript || "";
-        if (res.isFinal) fin += txt;
-        else inter += txt;
+        if (res.isFinal) fin += ` ${txt.trim()}`;
+        else inter += ` ${txt.trim()}`;
       }
-      if (fin.trim()) capturedFinal += ` ${fin.trim()}`;
-      setInterimText((capturedFinal + " " + inter).trim());
+      if (fin.trim()) capturedFinal = `${capturedFinal} ${fin.trim()}`.trim();
+      latestInterim = inter.trim();
+      setInterimText(`${capturedFinal} ${latestInterim}`.trim());
+      armSilenceTimer();
     };
 
     rec.onerror = (ev) => {
@@ -384,35 +583,32 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     rec.onend = () => {
+      clearSilenceTimer();
       stopLevelMeter();
       micStreamRef.current?.getTracks().forEach((t) => t.stop());
       micStreamRef.current = null;
       recognitionRef.current = null;
 
-      const spoken = capturedFinal.trim();
+      const spoken = `${capturedFinal} ${latestInterim}`.trim();
       setInterimText("");
 
-      if (!micActiveRef.current) {
-        setStatus("ready");
-        return;
-      }
-
-      if (mutedRef.current) {
+      if (!micActiveRef.current || mutedRef.current) {
         setStatus("ready");
         return;
       }
 
       if (!spoken) {
-        // Automatischer Hands-Free VAD-Neustart solange Mikrofon an ist
         window.setTimeout(() => {
           if (micActiveRef.current && !mutedRef.current) {
             void startHandsFreeListenCycle();
           }
-        }, 260);
+        }, 250);
         return;
       }
 
-      void processVoiceTurn(spoken);
+      if (finalizedBySilence || spoken) {
+        void processVoiceTurn(spoken);
+      }
     };
 
     try {
@@ -425,6 +621,7 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    clearSilenceTimer,
     releaseMic,
     settings?.preferred_mic_device_id,
     startAudioFallbackRecording,
@@ -436,12 +633,41 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const processVoiceTurn = useCallback(
     async (userText: string) => {
       const clean = userText.trim();
-      if (!clean) return;
+      const filesToSend = stagedFilesRef.current;
+      if (!clean && filesToSend.length === 0) return;
+
+      let encodedAttachments: ChatAttachmentPayload[] = [];
+      if (filesToSend.length > 0) {
+        try {
+          encodedAttachments = await Promise.all(
+            filesToSend.map(async (item) => ({
+              filename: item.file.name,
+              mime_type: item.file.type || "application/octet-stream",
+              data_base64: await fileToBase64(item.file),
+            }))
+          );
+          filesToSend.forEach((f) => {
+            if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
+          });
+          setStagedFiles([]);
+        } catch (err) {
+          setErrorMsg(
+            err instanceof Error ? err.message : "Anhang konnte nicht gelesen werden."
+          );
+          setStatus("ready");
+          return;
+        }
+      }
+
+      const displayLabel =
+        encodedAttachments.length > 0
+          ? `${encodedAttachments.map((a) => `📎 ${a.filename}`).join(" ")} ${clean}`.trim()
+          : clean;
 
       const userEntry: VoiceTurnLog = {
         id: `vu_${Date.now()}`,
         role: "user",
-        text: clean,
+        text: displayLabel,
       };
       const priorHistory = turnsRef.current.slice(-10).map((t) => ({
         role: t.role,
@@ -456,7 +682,12 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       try {
         const res = await api.sendVoiceTurn(
-          { message: clean, history: priorHistory },
+          {
+            message: clean,
+            history: priorHistory,
+            attachments: encodedAttachments,
+            model: voiceModelModeRef.current,
+          },
           ctrl.signal
         );
         const modelEntry: VoiceTurnLog = {
@@ -470,13 +701,24 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
         void refreshStatus();
 
-        speakGermanReply(res.reply, () => {
-          if (micActiveRef.current && !mutedRef.current) {
-            void startHandsFreeListenCycle();
-          } else {
-            setStatus("ready");
+        speakGermanReply(
+          res.reply,
+          () => {
+            if (micActiveRef.current && !mutedRef.current) {
+              void startHandsFreeListenCycle();
+            } else {
+              setStatus("ready");
+            }
+          },
+          // Barge-In: Nutzer spricht während Atlas redet -> sofort neu zuhören
+          () => {
+            if (micActiveRef.current && !mutedRef.current) {
+              void startHandsFreeListenCycle();
+            } else {
+              setStatus("ready");
+            }
           }
-        });
+        );
       } catch (err) {
         if ((err as Error)?.name === "AbortError") {
           setStatus("ready");
@@ -518,7 +760,7 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const sendTextTurn = useCallback(
     (text: string) => {
       const clean = text.trim();
-      if (!clean || status === "thinking") return;
+      if ((!clean && stagedFilesRef.current.length === 0) || status === "thinking") return;
       releaseMic();
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
@@ -533,6 +775,11 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status,
       micActive,
       isMuted,
+      voiceModelMode,
+      setVoiceModelMode,
+      stagedFiles,
+      addVoiceFiles,
+      removeVoiceFile,
       useAudioFallback,
       setUseAudioFallback,
       isRecordingFallback,
@@ -551,6 +798,10 @@ export const VoiceProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status,
       micActive,
       isMuted,
+      voiceModelMode,
+      stagedFiles,
+      addVoiceFiles,
+      removeVoiceFile,
       useAudioFallback,
       isRecordingFallback,
       interimText,

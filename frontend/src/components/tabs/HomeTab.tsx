@@ -1,15 +1,20 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Brain,
   Calendar,
   Clock,
+  FileText,
   Loader2,
   Mic,
   MicOff,
+  Paperclip,
   Send,
   Square,
   Volume2,
+  X,
+  Zap,
 } from "lucide-react";
 import { useApp } from "../../context/AppContext";
 import { useVoice } from "../../context/VoiceContext";
@@ -29,6 +34,11 @@ export const HomeTab: React.FC = () => {
     status,
     micActive,
     isMuted,
+    voiceModelMode,
+    setVoiceModelMode,
+    stagedFiles,
+    addVoiceFiles,
+    removeVoiceFile,
     isRecordingFallback,
     interimText,
     turns,
@@ -43,6 +53,7 @@ export const HomeTab: React.FC = () => {
 
   const [todayEvents, setTodayEvents] = useState<CalendarOccurrence[]>([]);
   const [quickInput, setQuickInput] = useState<string>("");
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const assistantName = settings?.ai_name || "Atlas";
 
@@ -88,7 +99,7 @@ export const HomeTab: React.FC = () => {
 
   const handleQuickSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!quickInput.trim()) return;
+    if (!quickInput.trim() && stagedFiles.length === 0) return;
     sendTextTurn(quickInput);
     setQuickInput("");
   };
@@ -98,15 +109,43 @@ export const HomeTab: React.FC = () => {
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-slate-50 px-4 py-6 dark:bg-zinc-950">
       <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col items-center justify-between gap-6">
-        {/* Kopfbereich: Nur „Atlas Voice“ + Status */}
-        <div className="text-center">
+        {/* Kopfbereich: Nur „Atlas Voice“ + Status + Schnell/Tief Modell-Umschalter */}
+        <div className="flex flex-col items-center gap-2 text-center">
           <h1 className="text-xl font-bold tracking-tight text-slate-900 sm:text-2xl dark:text-zinc-100">
             {assistantName} Voice
           </h1>
-          <p className="mt-1 text-xs font-medium text-slate-500 dark:text-zinc-400">
+          <p className="text-xs font-medium text-slate-500 dark:text-zinc-400">
             {statusLabel}
             {status === "listening" && interimText ? ` · „${interimText}“` : ""}
           </p>
+
+          {/* Modell-Umschalter: Schnell vs. Tief (Denken) */}
+          <div className="mt-1 inline-flex items-center rounded-xl border border-slate-200 bg-white p-1 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+            <button
+              type="button"
+              onClick={() => setVoiceModelMode("fast")}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                voiceModelMode === "fast"
+                  ? "bg-indigo-600 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>Schnell</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setVoiceModelMode("deep")}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold transition ${
+                voiceModelMode === "deep"
+                  ? "bg-violet-600 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+              }`}
+            >
+              <Brain className="h-3.5 w-3.5" />
+              <span>Tief / Denken</span>
+            </button>
+          </div>
         </div>
 
         {/* Zentrale Jarvis-Style Voice-Bubble / Energiekugel */}
@@ -247,22 +286,86 @@ export const HomeTab: React.FC = () => {
             </div>
           )}
 
-          <form onSubmit={handleQuickSubmit} className="flex w-full max-w-lg gap-2">
+          {/* Kompaktes Datei-Anhang-Widget für den nächsten Voice-Prompt */}
+          <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-3 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
             <input
-              type="text"
-              value={quickInput}
-              onChange={(e) => setQuickInput(e.target.value)}
-              placeholder={`Frag ${assistantName} etwas (Kalender, Google Drive, Web-Suche)…`}
-              className="flex-1 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs outline-none focus:border-indigo-500 dark:border-zinc-800 dark:bg-zinc-900"
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                addVoiceFiles(e.target.files);
+                e.target.value = "";
+              }}
             />
-            <button
-              type="submit"
-              disabled={!quickInput.trim() || status === "thinking"}
-              className="flex items-center justify-center rounded-xl bg-indigo-600 px-3.5 py-2 text-white hover:bg-indigo-500 disabled:opacity-40"
-            >
-              <Send className="h-3.5 w-3.5" />
-            </button>
-          </form>
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-zinc-400">
+                <Paperclip className="h-3.5 w-3.5 text-indigo-500" />
+                <span>
+                  {stagedFiles.length > 0
+                    ? `${stagedFiles.length} Datei(en) für die nächste Sprachfrage bereit`
+                    : "Dateien für Atlas Voice anhängen (PDF, Bild, Text)"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="flex shrink-0 items-center gap-1 rounded-xl border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+              >
+                <Paperclip className="h-3.5 w-3.5" />
+                <span>+ Datei</span>
+              </button>
+            </div>
+
+            {stagedFiles.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {stagedFiles.map((sf) => (
+                  <div
+                    key={sf.id}
+                    className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 py-1 pl-2 pr-1 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                  >
+                    {sf.previewUrl ? (
+                      <img
+                        src={sf.previewUrl}
+                        alt={sf.file.name}
+                        className="h-5 w-5 rounded object-cover"
+                      />
+                    ) : (
+                      <FileText className="h-3.5 w-3.5 text-indigo-500" />
+                    )}
+                    <span className="max-w-[150px] truncate font-medium text-slate-700 dark:text-zinc-200">
+                      {sf.file.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => removeVoiceFile(sf.id)}
+                      className="rounded p-0.5 text-slate-400 hover:text-rose-500"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <form onSubmit={handleQuickSubmit} className="mt-2.5 flex gap-2">
+              <input
+                type="text"
+                value={quickInput}
+                onChange={(e) => setQuickInput(e.target.value)}
+                placeholder={`Oder tippe eine Frage an ${assistantName}…`}
+                className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800"
+              />
+              <button
+                type="submit"
+                disabled={(!quickInput.trim() && stagedFiles.length === 0) || status === "thinking"}
+                className="flex items-center justify-center rounded-xl bg-indigo-600 px-3 py-1.5 text-white hover:bg-indigo-500 disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            </form>
+          </div>
         </div>
 
         {/* Kompakte Übersicht: Heutige anstehende Termine */}

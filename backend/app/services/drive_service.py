@@ -495,6 +495,9 @@ async def sync_with_google_drive(db: Session) -> DriveSyncReportOut:
                 client, headers, "Backups", parent_id=root_id
             )
 
+            # Bestehende Studienfächer automatisch mit Uni/{Skripte,Vorlesungen,Lösungen}/<Fach> abgleichen
+            await ensure_all_courses_uni_folders(db)
+
             # 1. Konsistentes Online-SQLite-Backup nach Drive hochladen
             sync_db_snapshot = BACKUP_DIR / "personal_os_sync_latest.db"
             try:
@@ -707,23 +710,99 @@ def trigger_background_drive_sync() -> None:
 # ==============================================================================
 # AUTO-ORDNER FÜR STUDIENFÄCHER (Uni/<Fachname>) & AGENT-DRIVE-TOOLS
 # ==============================================================================
-async def ensure_uni_course_folder(db: Session, course_name: str) -> str | None:
-    """Legt im Google-Drive-Hauptordner ‚Uni‘ automatisch einen Unterordner für das Fach an."""
+async def ensure_uni_course_folders(db: Session, course_name: str) -> dict[str, str]:
+    """
+    Legt im Google-Drive-Hauptordner ‚Uni‘ automatisch 1:1-Unterordner in
+    ‚Uni/Skripte/<Fachname>‘, ‚Uni/Vorlesungen/<Fachname>‘ und ‚Uni/Lösungen/<Fachname>‘
+    an (ohne Duplikate, falls ein Ordner bereits existiert).
+    """
     raw = get_raw_settings_map(db)
     if not is_gdrive_token_active(raw):
-        return None
+        return {}
+    clean_name = course_name.strip()
+    if not clean_name:
+        return {}
     try:
         token = await get_valid_access_token(db)
         headers = {"Authorization": f"Bearer {token}"}
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        async with httpx.AsyncClient(timeout=30.0) as client:
             uni_id, _ = await _find_or_create_folder(client, headers, "Uni")
-            course_folder_id, _ = await _find_or_create_folder(
-                client, headers, course_name.strip(), parent_id=uni_id
+            scripts_root_id, _ = await _find_or_create_folder(
+                client, headers, "Skripte", parent_id=uni_id
             )
-            return course_folder_id
+            lectures_root_id, _ = await _find_or_create_folder(
+                client, headers, "Vorlesungen", parent_id=uni_id
+            )
+            solutions_root_id, _ = await _find_or_create_folder(
+                client, headers, "Lösungen", parent_id=uni_id
+            )
+
+            scripts_sub_id, _ = await _find_or_create_folder(
+                client, headers, clean_name, parent_id=scripts_root_id
+            )
+            lectures_sub_id, _ = await _find_or_create_folder(
+                client, headers, clean_name, parent_id=lectures_root_id
+            )
+            solutions_sub_id, _ = await _find_or_create_folder(
+                client, headers, clean_name, parent_id=solutions_root_id
+            )
+            return {
+                "scripts": scripts_sub_id,
+                "lectures": lectures_sub_id,
+                "solutions": solutions_sub_id,
+            }
     except Exception as exc:
-        logger.warning("Konnte Google-Drive-Ordner Uni/%s nicht anlegen: %s", course_name, exc)
-        return None
+        logger.warning("Konnte Uni-Unterordner für %s nicht anlegen: %s", course_name, exc)
+        return {}
+
+
+async def ensure_uni_course_folder(db: Session, course_name: str) -> str | None:
+    folders = await ensure_uni_course_folders(db, course_name)
+    return folders.get("scripts")
+
+
+async def rename_drive_folders(
+    db: Session,
+    folder_ids: list[str | None],
+    new_name: str,
+) -> None:
+    """Benennt alle verknüpften Fach-Unterordner in Google Drive automatisch mit um."""
+    valid_ids = [fid for fid in folder_ids if fid]
+    if not valid_ids or not new_name.strip():
+        return
+    raw = get_raw_settings_map(db)
+    if not is_gdrive_token_active(raw):
+        return
+    try:
+        token = await get_valid_access_token(db)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            for fid in valid_ids:
+                await client.patch(
+                    f"{DRIVE_API_BASE}/files/{fid}",
+                    headers=headers,
+                    json={"name": new_name.strip()},
+                )
+    except Exception as exc:
+        logger.warning("Konnte Drive-Ordner nicht auf %s umbenennen: %s", new_name, exc)
+
+
+async def ensure_all_courses_uni_folders(db: Session) -> None:
+    """Stellt beim Sync sicher, dass alle bestehenden Fächer ihre Uni-Unterordner besitzen."""
+    courses = db.query(StudyCourse).all()
+    for c in courses:
+        if c.drive_scripts_folder_id and c.drive_lectures_folder_id and c.drive_solutions_folder_id:
+            continue
+        folders = await ensure_uni_course_folders(db, c.name)
+        if folders:
+            c.drive_scripts_folder_id = folders.get("scripts") or c.drive_scripts_folder_id
+            c.drive_lectures_folder_id = folders.get("lectures") or c.drive_lectures_folder_id
+            c.drive_solutions_folder_id = folders.get("solutions") or c.drive_solutions_folder_id
+            c.drive_folder_id = c.drive_scripts_folder_id or c.drive_folder_id
+            db.commit()
 
 
 async def upload_file_to_drive_folder(

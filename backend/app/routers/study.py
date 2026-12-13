@@ -39,7 +39,11 @@ from ..schemas import (
     StudyExamOut,
     StudyExamUpdateRequest,
 )
-from ..services.drive_service import ensure_uni_course_folder, upload_file_to_drive_folder
+from ..services.drive_service import (
+    ensure_uni_course_folders,
+    rename_drive_folders,
+    upload_file_to_drive_folder,
+)
 from ..services.gemini_service import GeminiServiceError
 from ..services.settings_service import touch_auto_sync
 from ..services.study_service import (
@@ -92,10 +96,13 @@ async def create_course(
     db.commit()
     db.refresh(course)
 
-    # Automatisch Unterordner Uni/<Fachname> in Google Drive anlegen (falls Drive verbunden)
-    drive_fid = await ensure_uni_course_folder(db, course.name)
-    if drive_fid:
-        course.drive_folder_id = drive_fid
+    # Automatisch Unterordner Uni/{Skripte,Vorlesungen,Lösungen}/<Fachname> in Google Drive anlegen
+    folders = await ensure_uni_course_folders(db, course.name)
+    if folders:
+        course.drive_scripts_folder_id = folders.get("scripts")
+        course.drive_lectures_folder_id = folders.get("lectures")
+        course.drive_solutions_folder_id = folders.get("solutions")
+        course.drive_folder_id = folders.get("scripts")
         db.commit()
         db.refresh(course)
 
@@ -104,7 +111,7 @@ async def create_course(
 
 
 @router.patch("/courses/{course_id}", response_model=StudyCourseOut)
-def update_course(
+async def update_course(
     course_id: str,
     payload: StudyCourseUpdateRequest,
     db: Session = Depends(get_db),
@@ -112,6 +119,7 @@ def update_course(
     course = db.query(StudyCourse).filter(StudyCourse.id == course_id).first()
     if course is None:
         raise HTTPException(status_code=404, detail="Kurs nicht gefunden.")
+    old_name = course.name
     if payload.name is not None:
         course.name = payload.name.strip() or course.name
     if payload.short_code is not None:
@@ -127,6 +135,20 @@ def update_course(
     course.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(course)
+
+    # Zugehörige Google-Drive-Unterordner automatisch mit umbenennen
+    if payload.name is not None and course.name != old_name:
+        await rename_drive_folders(
+            db,
+            [
+                course.drive_scripts_folder_id,
+                course.drive_lectures_folder_id,
+                course.drive_solutions_folder_id,
+                course.drive_folder_id,
+            ],
+            course.name,
+        )
+
     touch_auto_sync(db)
     return build_course_out(db, course)
 
@@ -170,8 +192,9 @@ async def upload_course_script(
     course.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(course)
-    if course.drive_folder_id:
-        await upload_file_to_drive_folder(db, dest_path, course.drive_folder_id, orig_name)
+    target_scripts_folder = course.drive_scripts_folder_id or course.drive_folder_id
+    if target_scripts_folder:
+        await upload_file_to_drive_folder(db, dest_path, target_scripts_folder, orig_name)
     touch_auto_sync(db)
     return build_course_out(db, course)
 
@@ -222,6 +245,10 @@ async def create_and_analyze_session(
         target_audio.write_bytes(await audio_file.read())
         audio_path_str = str(target_audio)
         audio_mime = audio_file.content_type
+        if course.drive_lectures_folder_id:
+            await upload_file_to_drive_folder(
+                db, target_audio, course.drive_lectures_folder_id, audio_fname
+            )
 
     pdf_fname: str | None = None
     pdf_path_str: str | None = None
@@ -230,6 +257,10 @@ async def create_and_analyze_session(
         target_pdf = SESSIONS_DIR / _safe_filename(pdf_fname, prefix="slides_")
         target_pdf.write_bytes(await pdf_file.read())
         pdf_path_str = str(target_pdf)
+        if course.drive_lectures_folder_id:
+            await upload_file_to_drive_folder(
+                db, target_pdf, course.drive_lectures_folder_id, pdf_fname
+            )
 
     session = LectureSession(
         course_id=course.id,
@@ -472,6 +503,15 @@ async def upload_and_grade_submission(
     db.add(submission)
     db.commit()
     db.refresh(submission)
+
+    if submission.course_id:
+        linked_course = (
+            db.query(StudyCourse).filter(StudyCourse.id == submission.course_id).first()
+        )
+        if linked_course and linked_course.drive_solutions_folder_id:
+            await upload_file_to_drive_folder(
+                db, dest, linked_course.drive_solutions_folder_id, orig_name
+            )
 
     try:
         submission = grade_handwritten_submission(db, submission)

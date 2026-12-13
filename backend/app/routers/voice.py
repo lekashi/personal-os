@@ -185,12 +185,20 @@ def post_voice_conversation_turn(
     antwortet in sauberem, sprechfreundlichem Hochdeutsch (de-DE) und triggert Auto-Memory im Hintergrund.
     """
     user_msg = payload.message.strip()
-    if not user_msg:
-        raise HTTPException(status_code=422, detail="Spracheingabe darf nicht leer sein.")
+    if not user_msg and not payload.attachments:
+        raise HTTPException(status_code=422, detail="Spracheingabe oder Anhang erforderlich.")
 
     raw = get_raw_settings_map(db)
     ai_name = raw.get("ai_name") or "Atlas"
-    model = normalize_gemini_model(payload.model or raw.get("default_gemini_model"))
+
+    req_model = (payload.model or "").strip().lower()
+    if req_model == "deep":
+        model = "gemini-3.5-pro"
+    elif req_model == "fast":
+        model = "gemini-3.5-flash-lite"
+    else:
+        model = normalize_gemini_model(payload.model or raw.get("default_gemini_model"))
+
     os_context = format_context_prompt_block(db)
 
     voice_system_prompt = (
@@ -207,7 +215,11 @@ def post_voice_conversation_turn(
 
     try:
         client, _ = get_client_and_system_prompt(db, include_memory=False)
-        contents, prompt_chars = _build_contents(payload.history, user_msg)
+        contents, prompt_chars = _build_contents(
+            payload.history,
+            user_msg,
+            attachments=payload.attachments,
+        )
         cfg = types.GenerateContentConfig(
             system_instruction=voice_system_prompt,
             temperature=0.55,

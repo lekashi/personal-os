@@ -69,6 +69,7 @@ export const StudyTab: React.FC = () => {
   const [newCourseName, setNewCourseName] = useState<string>("");
   const [newCourseSemester, setNewCourseSemester] = useState<string>("");
   const [courseMenuOpen, setCourseMenuOpen] = useState<boolean>(false);
+  const [openRowMenuCourseId, setOpenRowMenuCourseId] = useState<string | null>(null);
   const [editingCourse, setEditingCourse] = useState<boolean>(false);
   const [editCourseName, setEditCourseName] = useState<string>("");
   const [editCourseSemester, setEditCourseSemester] = useState<string>("");
@@ -224,23 +225,30 @@ export const StudyTab: React.FC = () => {
     }
   };
 
-  const handleDeleteActiveCourse = async () => {
-    if (!activeCourse) return;
-    if (!window.confirm(`Fach „${activeCourse.name}“ inklusive aller Vorlesungen wirklich löschen?`)) {
+  const handleDeleteCourseById = async (course: StudyCourse) => {
+    if (!window.confirm(`Fach „${course.name}“ inklusive aller Vorlesungen wirklich löschen?`)) {
       return;
     }
     setCourseMenuOpen(false);
+    setOpenRowMenuCourseId(null);
     setBusyAction("delete-course");
     try {
-      await api.deleteCourse(activeCourse.id);
-      setSelectedCourseId("");
+      await api.deleteCourse(course.id);
+      if (selectedCourseId === course.id) {
+        setSelectedCourseId("");
+      }
       await loadAllStudyData();
-      notify("ok", `Fach „${activeCourse.name}“ gelöscht.`);
+      notify("ok", `Fach „${course.name}“ gelöscht.`);
     } catch (err) {
       notify("err", err instanceof ApiError ? err.message : "Löschen fehlgeschlagen.");
     } finally {
       setBusyAction("");
     }
+  };
+
+  const handleDeleteActiveCourse = async () => {
+    if (!activeCourse) return;
+    await handleDeleteCourseById(activeCourse);
   };
 
   const handleUploadScript = async (file: File) => {
@@ -744,10 +752,10 @@ export const StudyTab: React.FC = () => {
                               {activeCourse.semester}
                             </span>
                           )}
-                          {activeCourse.drive_folder_id && (
+                          {(activeCourse.drive_scripts_folder_id || activeCourse.drive_folder_id) && (
                             <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
                               <Cloud className="h-3 w-3" />
-                              Drive: Uni/{activeCourse.name}
+                              Drive: Uni/Skripte & Vorlesungen/{activeCourse.name}
                             </span>
                           )}
                         </div>
@@ -844,6 +852,89 @@ export const StudyTab: React.FC = () => {
                     <p className="py-4 text-center text-xs text-slate-400">
                       Lege links zuerst dein erstes Studienfach an (oder synchronisiere PDFs über Google Drive).
                     </p>
+                  )}
+
+                  {/* Übersicht „Meine Fächer“ mit Drei-Punkte-Menü (⋮) bei jedem Fach */}
+                  {courses.length > 0 && (
+                    <div className="mt-4 border-t border-slate-100 pt-3 dark:border-zinc-800">
+                      <div className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
+                        Meine Fächer ({courses.length})
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {courses.map((c) => {
+                          const isSelected = c.id === selectedCourseId;
+                          return (
+                            <div
+                              key={c.id}
+                              onClick={() => {
+                                setSelectedCourseId(c.id);
+                                setOpenRowMenuCourseId(null);
+                              }}
+                              className={`relative flex cursor-pointer items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+                                isSelected
+                                  ? "border-indigo-500 bg-indigo-50/50 dark:border-indigo-500/70 dark:bg-indigo-500/10"
+                                  : "border-slate-200 bg-slate-50/60 hover:border-slate-300 dark:border-zinc-800 dark:bg-zinc-950/50"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-semibold text-slate-800 dark:text-zinc-100">
+                                  {c.name}
+                                </div>
+                                <div className="text-[11px] text-slate-400">
+                                  {c.semester || "Aktuelles Semester"}
+                                  {c.drive_scripts_folder_id ? " · Drive ✓" : ""}
+                                </div>
+                              </div>
+
+                              <div
+                                className="relative shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenRowMenuCourseId((prev) =>
+                                      prev === c.id ? null : c.id
+                                    )
+                                  }
+                                  title="Fach bearbeiten oder löschen"
+                                  className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                                >
+                                  <MoreVertical className="h-4 w-4" />
+                                </button>
+
+                                {openRowMenuCourseId === c.id && (
+                                  <div className="absolute right-0 top-8 z-40 w-44 rounded-xl border border-slate-200 bg-white p-1 shadow-xl dark:border-zinc-700 dark:bg-zinc-900">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedCourseId(c.id);
+                                        setEditCourseName(c.name);
+                                        setEditCourseSemester(c.semester || "");
+                                        setEditingCourse(true);
+                                        setOpenRowMenuCourseId(null);
+                                      }}
+                                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                                    >
+                                      <Edit3 className="h-3.5 w-3.5 text-indigo-500" />
+                                      <span>Bearbeiten / Umbenennen</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteCourseById(c)}
+                                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                      <span>Löschen</span>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
                 </div>
               </div>

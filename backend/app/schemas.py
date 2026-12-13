@@ -332,6 +332,9 @@ class StudyCourseOut(BaseModel):
     status_quo_page: int = 0
     master_summary: str = ""
     drive_folder_id: str | None = None
+    drive_scripts_folder_id: str | None = None
+    drive_lectures_folder_id: str | None = None
+    drive_solutions_folder_id: str | None = None
     session_count: int = 0
     formula_count: int = 0
     created_at: datetime
@@ -560,8 +563,9 @@ class MemoryImportResponse(BaseModel):
 
 
 class VoiceTurnRequest(BaseModel):
-    message: str = Field(..., min_length=1)
+    message: str = ""
     history: list[ChatHistoryTurn] = Field(default_factory=list)
+    attachments: list[ChatAttachmentIn] = Field(default_factory=list)
     model: str | None = None
 
 

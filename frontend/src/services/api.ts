@@ -638,6 +638,7 @@ export const api = {
     params: {
       message: string;
       history?: Array<{ role: "user" | "model"; content: string }>;
+      attachments?: ChatAttachmentPayload[];
       model?: string;
     },
     signal?: AbortSignal
@@ -647,6 +648,7 @@ export const api = {
       body: JSON.stringify({
         message: params.message,
         history: params.history || [],
+        attachments: params.attachments || [],
         model: params.model || null,
       }),
       signal,
