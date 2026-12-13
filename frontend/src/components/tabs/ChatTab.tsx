@@ -1,0 +1,722 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Cloud,
+  Cpu,
+  EyeOff,
+  HardDrive,
+  Key,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Send,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { useApp } from "../../context/AppContext";
+import { ApiError, api } from "../../services/api";
+import { localChatsStore } from "../../services/localChats";
+import type { ChatMessageItem, GeminiModelInfo, StorageMode } from "../../types";
+
+const FALLBACK_MODELS: GeminiModelInfo[] = [
+  {
+    id: "gemini-3.5-flash-lite",
+    label: "Gemini 3.5 Flash-Lite",
+    badge: "Standard · Ultra-Schnell & Günstig",
+    description: "Minimale Latenz und geringste Token-Kosten – Standard-Modell.",
+    input_eur_per_1m: 0.092,
+    output_eur_per_1m: 0.37,
+  },
+  {
+    id: "gemini-3.5-flash",
+    label: "Gemini 3.5 Flash",
+    badge: "Schnell & Smart",
+    description: "Optimale Balance aus Geschwindigkeit, Qualität und niedrigen Kosten.",
+    input_eur_per_1m: 0.28,
+    output_eur_per_1m: 2.3,
+  },
+  {
+    id: "gemini-3.5-pro",
+    label: "Gemini 3.5 Pro",
+    badge: "Deep Reasoning",
+    description: "Maximale Intelligenz für komplexe Analysen, Coding & Studium.",
+    input_eur_per_1m: 1.15,
+    output_eur_per_1m: 9.2,
+  },
+];
+
+/** Leichtgewichtiger, sicherer Markdown-Renderer für Code-Blöcke, Inline-Code & Hervorhebungen */
+const FormattedMessageContent: React.FC<{ content: string }> = ({ content }) => {
+  const segments = useMemo(() => {
+    const parts: Array<{ type: "text" | "code"; lang?: string; value: string }> = [];
+    const fenceRegex = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let match: RegExpExecArray | null;
+
+    while ((match = fenceRegex.exec(content)) !== null) {
+      if (match.index > lastIdx) {
+        parts.push({ type: "text", value: content.slice(lastIdx, match.index) });
+      }
+      parts.push({
+        type: "code",
+        lang: match[1] || "code",
+        value: match[2].replace(/\n$/, ""),
+      });
+      lastIdx = match.index + match[0].length;
+    }
+    if (lastIdx < content.length) {
+      parts.push({ type: "text", value: content.slice(lastIdx) });
+    }
+    return parts;
+  }, [content]);
+
+  const renderInline = (line: string) => {
+    const tokens = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    return tokens.map((tok, i) => {
+      if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
+        return (
+          <code
+            key={i}
+            className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[0.85em] text-indigo-700 dark:bg-zinc-800 dark:text-indigo-300"
+          >
+            {tok.slice(1, -1)}
+          </code>
+        );
+      }
+      if (tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4) {
+        return (
+          <strong key={i} className="font-semibold">
+            {tok.slice(2, -2)}
+          </strong>
+        );
+      }
+      return <React.Fragment key={i}>{tok}</React.Fragment>;
+    });
+  };
+
+  return (
+    <div className="space-y-2.5 text-sm leading-relaxed">
+      {segments.map((seg, idx) => {
+        if (seg.type === "code") {
+          return (
+            <div
+              key={idx}
+              className="overflow-hidden rounded-xl border border-slate-200 bg-slate-900 text-slate-100 dark:border-zinc-700 dark:bg-zinc-950"
+            >
+              <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/60 px-3 py-1 text-[11px] font-mono text-slate-400">
+                <span>{seg.lang}</span>
+              </div>
+              <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed">
+                <code>{seg.value}</code>
+              </pre>
+            </div>
+          );
+        }
+
+        return (
+          <div key={idx} className="whitespace-pre-wrap break-words">
+            {seg.value.split("\n").map((line, lineIdx, arr) => (
+              <React.Fragment key={lineIdx}>
+                {renderInline(line)}
+                {lineIdx < arr.length - 1 && "\n"}
+              </React.Fragment>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+export const ChatTab: React.FC = () => {
+  const {
+    settings,
+    systemStatus,
+    setActiveTab,
+    setActiveSubSection,
+    chatStorageMode,
+    setChatStorageMode,
+    activeCloudChatId,
+    setActiveCloudChatId,
+    activeLocalChatId,
+    setActiveLocalChatId,
+    refreshCloudChats,
+    refreshLocalChats,
+    refreshStatus,
+    incognitoResetCounter,
+  } = useApp();
+
+  const [models, setModels] = useState<GeminiModelInfo[]>(FALLBACK_MODELS);
+  const [selectedModel, setSelectedModel] = useState<string>(
+    settings?.default_gemini_model || "gemini-3.5-flash-lite"
+  );
+  const [messages, setMessages] = useState<ChatMessageItem[]>([]);
+  const [input, setInput] = useState<string>("");
+  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
+  const [errorBanner, setErrorBanner] = useState<{ message: string; code?: string } | null>(
+    null
+  );
+
+  const abortRef = useRef<AbortController | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const skipNextCloudFetchRef = useRef<string | null>(null);
+
+  // Offizielle Modelle vom Backend laden
+  useEffect(() => {
+    api
+      .getGeminiModels()
+      .then((list) => {
+        if (list.length > 0) setModels(list);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (settings?.default_gemini_model && messages.length === 0) {
+      setSelectedModel(settings.default_gemini_model);
+    }
+  }, [settings?.default_gemini_model, messages.length]);
+
+  // Konversation laden, wenn Speicher-Modus oder aktive Chat-ID wechselt
+  useEffect(() => {
+    setErrorBanner(null);
+
+    if (chatStorageMode === "incognito") {
+      setMessages([]);
+      return;
+    }
+
+    if (chatStorageMode === "local") {
+      if (!activeLocalChatId) {
+        setMessages([]);
+      } else {
+        const localSession = localChatsStore.get(activeLocalChatId);
+        setMessages(localSession?.messages || []);
+        if (localSession?.model) setSelectedModel(localSession.model);
+      }
+      return;
+    }
+
+    // Cloud-Modus
+    if (!activeCloudChatId) {
+      setMessages([]);
+      return;
+    }
+
+    if (skipNextCloudFetchRef.current === activeCloudChatId) {
+      skipNextCloudFetchRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingHistory(true);
+    api
+      .getCloudChat(activeCloudChatId)
+      .then((detail) => {
+        if (cancelled) return;
+        setMessages(detail.messages);
+        if (detail.model) setSelectedModel(detail.model);
+      })
+      .catch((err: ApiError) => {
+        if (!cancelled) setErrorBanner({ message: err.message, code: err.code });
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingHistory(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [chatStorageMode, activeCloudChatId, activeLocalChatId, incognitoResetCounter]);
+
+  // Automatisch zur neuesten Nachricht scrollen
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, isStreaming]);
+
+  const geminiConfigured = systemStatus?.gemini_configured ?? true;
+
+  const handleModeSwitch = (mode: StorageMode) => {
+    if (isStreaming) return;
+    setChatStorageMode(mode);
+  };
+
+  const handleClearIncognito = () => {
+    if (isStreaming) return;
+    setMessages([]);
+    setErrorBanner(null);
+  };
+
+  const handleStopStream = () => {
+    abortRef.current?.abort();
+    setIsStreaming(false);
+  };
+
+  const handleSend = async (customPrompt?: string) => {
+    const promptText = (customPrompt ?? input).trim();
+    if (!promptText || isStreaming) return;
+
+    setErrorBanner(null);
+    setInput("");
+
+    const nowIso = new Date().toISOString();
+    const tempUserId = `u_${Date.now()}`;
+    const tempModelId = `m_${Date.now() + 1}`;
+
+    const priorHistory = messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    const userMsg: ChatMessageItem = {
+      id: tempUserId,
+      role: "user",
+      content: promptText,
+      model: selectedModel,
+      created_at: nowIso,
+    };
+
+    const assistantPlaceholder: ChatMessageItem = {
+      id: tempModelId,
+      role: "model",
+      content: "",
+      model: selectedModel,
+      created_at: nowIso,
+    };
+
+    setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
+    setIsStreaming(true);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let streamedText = "";
+
+    try {
+      await api.streamChatMessage(
+        {
+          message: promptText,
+          model: selectedModel,
+          storage_mode: chatStorageMode,
+          chat_id: chatStorageMode === "cloud" ? activeCloudChatId : null,
+          history: chatStorageMode === "cloud" ? [] : priorHistory,
+        },
+        {
+          onSession: (newChatId) => {
+            if (chatStorageMode === "cloud" && !activeCloudChatId) {
+              skipNextCloudFetchRef.current = newChatId;
+              setActiveCloudChatId(newChatId);
+            }
+          },
+          onDelta: (delta) => {
+            streamedText += delta;
+            const snapshot = streamedText;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === tempModelId ? { ...m, content: snapshot } : m))
+            );
+          },
+          onDone: (meta) => {
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.id === tempUserId) {
+                  return { ...m, input_tokens: meta.input_tokens };
+                }
+                if (m.id === tempModelId) {
+                  return {
+                    ...m,
+                    content: streamedText || m.content,
+                    output_tokens: meta.output_tokens,
+                  };
+                }
+                return m;
+              })
+            );
+
+            // Im lokalen Modus ausschließlich im Browser (localStorage) persistieren
+            if (chatStorageMode === "local") {
+              const targetLocalId = activeLocalChatId || "";
+              const savedSession = localChatsStore.appendMessages(
+                targetLocalId,
+                selectedModel,
+                [
+                  {
+                    role: "user",
+                    content: promptText,
+                    model: selectedModel,
+                    input_tokens: meta.input_tokens,
+                  },
+                  {
+                    role: "model",
+                    content: streamedText,
+                    model: selectedModel,
+                    output_tokens: meta.output_tokens,
+                  },
+                ]
+              );
+              if (!activeLocalChatId) {
+                setActiveLocalChatId(savedSession.id);
+              }
+              refreshLocalChats();
+            }
+
+            if (chatStorageMode === "cloud") {
+              void refreshCloudChats();
+            }
+            void refreshStatus();
+          },
+        },
+        controller.signal
+      );
+    } catch (err) {
+      const apiErr =
+        err instanceof ApiError
+          ? err
+          : new ApiError("Unbekannter Fehler bei der Anfrage.");
+      setErrorBanner({ message: apiErr.message, code: apiErr.code });
+      // Leeren Assistenten-Platzhalter wieder entfernen, falls noch kein Text gestreamt wurde
+      if (!streamedText) {
+        setMessages((prev) => prev.filter((m) => m.id !== tempModelId));
+        setInput(promptText);
+      }
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void handleSend();
+    }
+  };
+
+  const activeModelInfo = models.find((m) => m.id === selectedModel) || models[0];
+
+  return (
+    <div className="flex h-full flex-col bg-slate-50 dark:bg-zinc-950">
+      {/* Obere Chat-Steuerleiste: Modell-Dropdown & 3 Speicher-Modi */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/70">
+        {/* Modell-Auswahl */}
+        <div className="flex items-center gap-2">
+          <label
+            htmlFor="gemini-model-select"
+            className="hidden text-xs font-medium text-slate-500 sm:inline dark:text-zinc-400"
+          >
+            Modell:
+          </label>
+          <select
+            id="gemini-model-select"
+            value={selectedModel}
+            onChange={(e) => setSelectedModel(e.target.value)}
+            disabled={isStreaming}
+            className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none transition focus:border-indigo-500 sm:text-sm dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+          >
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label} ({m.badge})
+              </option>
+            ))}
+          </select>
+          {activeModelInfo && (
+            <span className="hidden rounded-lg bg-indigo-500/10 px-2 py-1 text-[11px] font-medium text-indigo-600 xl:inline-block dark:text-indigo-400">
+              In {activeModelInfo.input_eur_per_1m} € · Out {activeModelInfo.output_eur_per_1m} € / 1M
+            </span>
+          )}
+        </div>
+
+        {/* Speicher-Modi Umschalter: Cloud-Chat | Lokaler Chat | Inkognito („Nicht speichern“) */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-zinc-800 dark:bg-zinc-800/80">
+            <button
+              type="button"
+              onClick={() => handleModeSwitch("cloud")}
+              title="In Backend-SQLite speichern & geräteübergreifend synchronisieren"
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                chatStorageMode === "cloud"
+                  ? "bg-indigo-600 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+              }`}
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              <span>Cloud-Chat</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleModeSwitch("local")}
+              title="Ausschließlich lokal in diesem Browser speichern (localStorage)"
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                chatStorageMode === "local"
+                  ? "bg-emerald-600 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+              }`}
+            >
+              <HardDrive className="h-3.5 w-3.5" />
+              <span>Lokaler Chat</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleModeSwitch("incognito")}
+              title="Nicht speichern: Verlauf wird beim Schließen oder Neuladen verworfen"
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                chatStorageMode === "incognito"
+                  ? "bg-amber-600 text-white shadow-sm"
+                  : "text-slate-600 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+              }`}
+            >
+              <EyeOff className="h-3.5 w-3.5" />
+              <span>Nicht speichern</span>
+            </button>
+          </div>
+
+          {chatStorageMode === "incognito" && messages.length > 0 && (
+            <button
+              type="button"
+              onClick={handleClearIncognito}
+              title="Flüchtigen Verlauf sofort verwerfen"
+              className="flex items-center gap-1 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Verwerfen</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Warnhinweis falls noch kein Gemini API Key im Backend gespeichert ist */}
+      {!geminiConfigured && (
+        <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2.5">
+            <Key className="h-4 w-4 shrink-0 text-amber-500" />
+            <span>
+              <strong>Kein Gemini API Key hinterlegt:</strong> Um den KI-Chat zu nutzen, speichere
+              bitte deinen Google Gemini API Key in den Einstellungen.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab("einstellungen");
+              setActiveSubSection("api");
+            }}
+            className="rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-500"
+          >
+            Zu API & Dienste
+          </button>
+        </div>
+      )}
+
+      {/* Fehler-Banner */}
+      {errorBanner && (
+        <div className="mx-4 mt-3 flex items-start justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+            <div>
+              <p className="font-semibold">Anfrage fehlgeschlagen</p>
+              <p className="mt-0.5 opacity-90">{errorBanner.message}</p>
+              {(errorBanner.code === "MISSING_API_KEY" ||
+                errorBanner.code === "INVALID_API_KEY") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("einstellungen");
+                    setActiveSubSection("api");
+                  }}
+                  className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500"
+                >
+                  <Key className="h-3.5 w-3.5" />
+                  <span>API Key jetzt prüfen</span>
+                </button>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="rounded-lg p-1 text-rose-500 hover:bg-rose-500/15"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Nachrichten-Verlauf */}
+      <div className="flex-1 overflow-y-auto px-4 py-5">
+        <div className="mx-auto max-w-3xl space-y-4">
+          {loadingHistory ? (
+            <div className="flex items-center justify-center gap-2 py-16 text-sm text-slate-500 dark:text-zinc-400">
+              <Loader2 className="h-5 w-5 animate-spin text-indigo-500" />
+              <span>Lade Konversation…</span>
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-12 text-center">
+              <div
+                className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl shadow-sm ${
+                  chatStorageMode === "cloud"
+                    ? "bg-indigo-500/15 text-indigo-500"
+                    : chatStorageMode === "local"
+                    ? "bg-emerald-500/15 text-emerald-500"
+                    : "bg-amber-500/15 text-amber-500"
+                }`}
+              >
+                {chatStorageMode === "cloud" ? (
+                  <Sparkles className="h-7 w-7" />
+                ) : chatStorageMode === "local" ? (
+                  <HardDrive className="h-7 w-7" />
+                ) : (
+                  <EyeOff className="h-7 w-7" />
+                )}
+              </div>
+
+              <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
+                {settings?.ai_name || "Atlas"} ·{" "}
+                {chatStorageMode === "cloud"
+                  ? "Cloud-Synchronisierter Chat"
+                  : chatStorageMode === "local"
+                  ? "Lokaler Geräte-Chat"
+                  : "Inkognito-Modus (Nicht speichern)"}
+              </h2>
+
+              <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 sm:text-sm dark:text-zinc-400">
+                {chatStorageMode === "cloud"
+                  ? "Dieser Chat wird sicher in deiner eigenen SQLite-Datenbank gespeichert und steht auf PC & Galaxy Tab S8 bereit."
+                  : chatStorageMode === "local"
+                  ? "Verlauf verbleibt ausschließlich im lokalen Browser-Speicher dieses Geräts. Es werden keine Nachrichten auf dem Server abgelegt."
+                  : "Keinerlei Verlaufsspeicherung in Datenbank oder Browser – beim Schließen oder Neuladen ist alles sofort verschwunden."}
+              </p>
+
+              <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
+                {[
+                  "Strukturiere meinen heutigen Lern- und Arbeitsplan",
+                  "Erkläre mir ein komplexes Konzept aus dem Studium Schritt für Schritt",
+                  "Hilf mir beim Debugging eines Docker- oder Python-Problems",
+                  "Fasse mir die wichtigsten Punkte eines Themas prägnant zusammen",
+                ].map((suggestion) => (
+                  <button
+                    key={suggestion}
+                    type="button"
+                    onClick={() => void handleSend(suggestion)}
+                    className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 transition hover:border-indigo-400 hover:bg-indigo-50/40 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-indigo-500/50 dark:hover:bg-zinc-800/80"
+                  >
+                    {suggestion}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            messages.map((msg) => {
+              const isUser = msg.role === "user";
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                >
+                  <div
+                    className={`max-w-[88%] rounded-2xl px-4 py-3 shadow-sm sm:max-w-[80%] ${
+                      isUser
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-200 bg-white text-slate-800 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+                    }`}
+                  >
+                    {!isUser && (
+                      <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
+                        <Cpu className="h-3.5 w-3.5" />
+                        <span>{settings?.ai_name || "Atlas"}</span>
+                        {msg.model && (
+                          <span className="font-normal text-slate-400 dark:text-zinc-500">
+                            · {msg.model}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {msg.content ? (
+                      <FormattedMessageContent content={msg.content} />
+                    ) : (
+                      <div className="flex items-center gap-2 py-1 text-xs text-slate-400 dark:text-zinc-500">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                        <span>Denkt nach…</span>
+                      </div>
+                    )}
+
+                    {(msg.input_tokens || msg.output_tokens) ? (
+                      <div
+                        className={`mt-2 text-right text-[10px] ${
+                          isUser
+                            ? "text-indigo-200"
+                            : "text-slate-400 dark:text-zinc-500"
+                        }`}
+                      >
+                        {isUser && msg.input_tokens
+                          ? `${msg.input_tokens.toLocaleString("de-DE")} Input-Tokens`
+                          : null}
+                        {!isUser && msg.output_tokens
+                          ? `${msg.output_tokens.toLocaleString("de-DE")} Output-Tokens`
+                          : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })
+          )}
+          <div ref={messagesEndRef} />
+        </div>
+      </div>
+
+      {/* Eingabebereich unten */}
+      <div className="border-t border-slate-200 bg-white p-3 sm:px-4 dark:border-zinc-800 dark:bg-zinc-900/90">
+        <div className="mx-auto flex max-w-3xl items-end gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (chatStorageMode === "cloud") setActiveCloudChatId(null);
+              else if (chatStorageMode === "local") setActiveLocalChatId(null);
+              else setMessages([]);
+            }}
+            disabled={isStreaming}
+            title="Neuen Chat beginnen"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
+          >
+            <Plus className="h-5 w-5" />
+          </button>
+
+          <div className="relative flex-1">
+            <textarea
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder={`Nachricht an ${settings?.ai_name || "Atlas"} (${selectedModel})…`}
+              className="max-h-36 min-h-[44px] w-full resize-y rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-indigo-500 focus:bg-white dark:border-zinc-700 dark:bg-zinc-800/90 dark:text-zinc-100 dark:focus:border-indigo-500 dark:focus:bg-zinc-800"
+            />
+          </div>
+
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={handleStopStream}
+              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-500"
+            >
+              <X className="h-4 w-4" />
+              <span>Stopp</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleSend()}
+              disabled={!input.trim()}
+              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm shadow-indigo-500/20 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Send className="h-4 w-4" />
+              <span className="hidden sm:inline">Senden</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

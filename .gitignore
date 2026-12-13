@@ -1,0 +1,27 @@
+# Strikte Trennung von Code & Nutzerdaten
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+data/backups/*
+!data/.gitkeep
+!data/backups/.gitkeep
+
+# Environment
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
