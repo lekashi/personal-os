@@ -5,6 +5,7 @@ import type {
   CalendarConflictItem,
   CalendarEventInput,
   CalendarOccurrence,
+  ChatAttachmentPayload,
   CloudChatDetail,
   CloudChatSummary,
   DailyBriefing,
@@ -19,6 +20,9 @@ import type {
   KnowledgeGraphNode,
   LectureSession,
   MemoryCategory,
+  MemoryFact,
+  MemoryFactCategory,
+  MemoryImportResponse,
   MemoryItem,
   QuizCard,
   SettingsUpdatePayload,
@@ -26,6 +30,7 @@ import type {
   StudyCourse,
   StudyExam,
   SystemStatus,
+  VoiceTurnResponse,
 } from "../types";
 
 export class ApiError extends Error {
@@ -205,6 +210,7 @@ export const api = {
       storage_mode: StorageMode;
       chat_id?: string | null;
       history?: Array<{ role: "user" | "model"; content: string }>;
+      attachments?: ChatAttachmentPayload[];
     },
     callbacks: StreamCallbacks,
     signal?: AbortSignal
@@ -220,6 +226,7 @@ export const api = {
           storage_mode: params.storage_mode,
           chat_id: params.chat_id || null,
           history: params.history || [],
+          attachments: params.attachments || [],
         }),
         signal,
       });
@@ -567,6 +574,69 @@ export const api = {
 
   regenerateBriefing: (): Promise<DailyBriefing> =>
     requestJson<DailyBriefing>("/api/briefing/generate", { method: "POST" }),
+
+  // Gedächtnis (Phase 3 memories Tabelle + Gemini-Import)
+  listMemories: (params?: {
+    category?: string;
+    source?: string;
+    q?: string;
+  }): Promise<MemoryFact[]> => {
+    const qs = new URLSearchParams();
+    if (params?.category && params.category !== "all") qs.set("category", params.category);
+    if (params?.source) qs.set("source", params.source);
+    if (params?.q) qs.set("q", params.q);
+    const s = qs.toString();
+    return requestJson<MemoryFact[]>(`/api/memory/memories${s ? `?${s}` : ""}`);
+  },
+
+  createMemory: (payload: {
+    category: MemoryFactCategory;
+    content: string;
+  }): Promise<MemoryFact> =>
+    requestJson<MemoryFact>("/api/memory/memories", {
+      method: "POST",
+      body: JSON.stringify({ ...payload, source: "manual" }),
+    }),
+
+  updateMemory: (
+    memoryId: string,
+    payload: { category?: MemoryFactCategory; content?: string }
+  ): Promise<MemoryFact> =>
+    requestJson<MemoryFact>(`/api/memory/memories/${encodeURIComponent(memoryId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMemory: (memoryId: string): Promise<{ deleted: boolean }> =>
+    requestJson<{ deleted: boolean }>(
+      `/api/memory/memories/${encodeURIComponent(memoryId)}`,
+      { method: "DELETE" }
+    ),
+
+  importMemories: (rawText: string): Promise<MemoryImportResponse> =>
+    requestJson<MemoryImportResponse>("/api/memory/import", {
+      method: "POST",
+      body: JSON.stringify({ raw_text: rawText }),
+    }),
+
+  // Atlas Voice Hochdeutsch Turn
+  sendVoiceTurn: (
+    params: {
+      message: string;
+      history?: Array<{ role: "user" | "model"; content: string }>;
+      model?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<VoiceTurnResponse> =>
+    requestJson<VoiceTurnResponse>("/api/voice/turn", {
+      method: "POST",
+      body: JSON.stringify({
+        message: params.message,
+        history: params.history || [],
+        model: params.model || null,
+      }),
+      signal,
+    }),
 
   // Gedächtnis & Knowledge Graph
   listMemoryItems: (category?: string, query?: string): Promise<MemoryItem[]> => {

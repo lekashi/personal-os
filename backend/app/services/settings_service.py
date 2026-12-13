@@ -24,6 +24,9 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "gdrive_user_email": "",
     "ai_name": "Atlas",
     "ai_voice": "Puck",
+    "chat_mic_enabled": "true",
+    "preferred_mic_device_id": "",
+    "voice_auto_listen": "true",
     "sync_mode": "auto",
     "last_sync_at": "",
     "sync_status": "synced",
@@ -148,6 +151,9 @@ def build_settings_response(db: Session) -> SettingsResponse:
         gdrive_token_expires_at=raw.get("gdrive_token_expires_at") or None,
         ai_name=raw.get("ai_name") or "Atlas",
         ai_voice=raw.get("ai_voice") or "Puck",
+        chat_mic_enabled=raw.get("chat_mic_enabled", "true").lower() == "true",
+        preferred_mic_device_id=raw.get("preferred_mic_device_id", ""),
+        voice_auto_listen=raw.get("voice_auto_listen", "true").lower() == "true",
         sync_mode=sync_mode,
         last_sync_at=raw.get("last_sync_at") or None,
         sync_status=raw.get("sync_status") or "synced",
@@ -186,6 +192,27 @@ def update_settings(db: Session, payload: SettingsUpdateRequest) -> SettingsResp
         set_setting(db, "ai_name", payload.ai_name.strip() or "Atlas", commit=False)
     if payload.ai_voice is not None:
         set_setting(db, "ai_voice", payload.ai_voice.strip() or "Puck", commit=False)
+    if payload.chat_mic_enabled is not None:
+        set_setting(
+            db,
+            "chat_mic_enabled",
+            "true" if payload.chat_mic_enabled else "false",
+            commit=False,
+        )
+    if payload.preferred_mic_device_id is not None:
+        set_setting(
+            db,
+            "preferred_mic_device_id",
+            payload.preferred_mic_device_id.strip(),
+            commit=False,
+        )
+    if payload.voice_auto_listen is not None:
+        set_setting(
+            db,
+            "voice_auto_listen",
+            "true" if payload.voice_auto_listen else "false",
+            commit=False,
+        )
     if payload.sync_mode is not None:
         set_setting(db, "sync_mode", payload.sync_mode, commit=False)
     if payload.auto_backup_enabled is not None:

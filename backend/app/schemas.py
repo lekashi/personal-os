@@ -31,6 +31,9 @@ class SettingsResponse(BaseModel):
     gdrive_token_expires_at: str | None = None
     ai_name: str = "Atlas"
     ai_voice: str = "Puck"
+    chat_mic_enabled: bool = True
+    preferred_mic_device_id: str = ""
+    voice_auto_listen: bool = True
     sync_mode: Literal["auto", "manual"] = "auto"
     last_sync_at: str | None = None
     sync_status: str = "synced"
@@ -53,6 +56,9 @@ class SettingsUpdateRequest(BaseModel):
     gdrive_folder_id: str | None = None
     ai_name: str | None = None
     ai_voice: str | None = None
+    chat_mic_enabled: bool | None = None
+    preferred_mic_device_id: str | None = None
+    voice_auto_listen: bool | None = None
     sync_mode: Literal["auto", "manual"] | None = None
     auto_backup_enabled: bool | None = None
     auto_backup_time: str | None = None
@@ -165,12 +171,19 @@ class ChatUpdateRequest(BaseModel):
     system_prompt: str | None = None
 
 
+class ChatAttachmentIn(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = "application/octet-stream"
+    data_base64: str = Field(..., min_length=1)
+
+
 class ChatCompletionRequest(BaseModel):
-    message: str = Field(..., min_length=1)
+    message: str = ""
     model: str = "gemini-3.5-flash-lite"
     storage_mode: StorageMode = "cloud"
     chat_id: str | None = None
     history: list[ChatHistoryTurn] = Field(default_factory=list)
+    attachments: list[ChatAttachmentIn] = Field(default_factory=list)
     system_prompt: str | None = None
 
 
@@ -500,6 +513,57 @@ class MemoryItemOut(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+MemoryFactCategory = Literal["person", "studium", "praeferenz", "projekt", "allgemein"]
+MemoryFactSource = Literal["auto_chat", "auto_voice", "manual", "gemini_import"]
+
+
+class MemoryCreateRequest(BaseModel):
+    category: MemoryFactCategory = "allgemein"
+    content: str = Field(..., min_length=2)
+    source: MemoryFactSource = "manual"
+
+
+class MemoryUpdateRequest(BaseModel):
+    category: MemoryFactCategory | None = None
+    content: str | None = Field(default=None, min_length=2)
+
+
+class MemoryOut(BaseModel):
+    id: str
+    category: str
+    content: str
+    source: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class MemoryImportRequest(BaseModel):
+    raw_text: str = Field(..., min_length=3)
+
+
+class MemoryImportResponse(BaseModel):
+    added: int
+    updated: int
+    skipped_duplicates: int
+    items: list[MemoryOut] = Field(default_factory=list)
+
+
+class VoiceTurnRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    history: list[ChatHistoryTurn] = Field(default_factory=list)
+    model: str | None = None
+
+
+class VoiceTurnResponse(BaseModel):
+    reply: str
+    model: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_eur: float = 0.0
 
 
 # ==============================================================================

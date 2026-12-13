@@ -52,12 +52,13 @@ const STATIC_SUB_NAV: Record<string, StaticSubItem[]> = {
     { id: "formulas", label: "Formelsammlung & Quiz", icon: Sparkles },
   ],
   gedaechtnis: [
-    { id: "default", label: "Knowledge Graph", icon: Network },
-    { id: "notes", label: "Fakten & Notizen", icon: Database },
+    { id: "notes", label: "Erinnerungen & Import", icon: Database },
+    { id: "graph", label: "Knowledge Graph", icon: Network },
     { id: "search", label: "Semantische KI-Suche", icon: Search },
   ],
   einstellungen: [
     { id: "anzeige", label: "Anzeige & Helligkeit", icon: Sliders },
+    { id: "mikrofon", label: "Mikrofon & Sprache", icon: Mic },
     { id: "api", label: "API, Drive & Stimme", icon: Key },
     { id: "sync", label: "Google Drive Sync", icon: FolderSync },
     { id: "backup", label: "Backup & Datenbank", icon: Database },

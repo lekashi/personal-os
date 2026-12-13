@@ -297,6 +297,27 @@ class MemoryItem(Base):
     )
 
 
+class Memory(Base):
+    """Phase 3: Automatisches Langzeitgedächtnis (memories Tabelle)."""
+
+    __tablename__ = "memories"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    category: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="allgemein", index=True
+    )  # "person" | "studium" | "praeferenz" | "projekt" | "allgemein"
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="manual", index=True
+    )  # "auto_chat" | "auto_voice" | "manual" | "gemini_import"
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
 class DriveSyncItem(Base):
     __tablename__ = "drive_sync_items"
 

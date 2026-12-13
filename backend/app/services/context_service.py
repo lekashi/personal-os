@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from ..config import APP_TZ
 from ..models import LectureSession, MemoryItem, QuizCard, StudyCourse, StudyExam
 from .calendar_service import list_occurrences_in_range
+from .memory_service import get_memory_context
 from .settings_service import get_raw_settings_map
 
 
@@ -180,7 +181,10 @@ def format_context_prompt_block(db: Session) -> str:
         f"(von {h['total_quiz_count']} gesamt)."
     )
 
-    if h["memories"]:
+    mem_block = get_memory_context(db)
+    if mem_block:
+        lines.append("\n" + mem_block)
+    elif h["memories"]:
         lines.append("\n=== GESPEICHERTE FAKTEN & NOTIZEN (GEDÄCHTNIS) ===")
         for m in h["memories"][:10]:
             lines.append(f"- [{m['category']}] {m['title']}: {m['content'][:220]}")

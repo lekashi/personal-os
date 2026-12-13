@@ -12,6 +12,7 @@ import {
   Link2,
   Loader2,
   LogOut,
+  Mic,
   Moon,
   RefreshCw,
   Shield,
@@ -24,6 +25,14 @@ import {
 import { useApp } from "../../context/AppContext";
 import { ApiError, api } from "../../services/api";
 import { connectGoogleDriveViaPopup } from "../../services/googleDriveAuth";
+import {
+  getCachedMicDeviceId,
+  getCachedMicEnabled,
+  getCachedVoiceAutoListen,
+  setCachedMicDeviceId,
+  setCachedMicEnabled,
+  setCachedVoiceAutoListen,
+} from "../../services/microphone";
 import type { BackupStatus, DriveStatus, DriveSyncReport } from "../../types";
 
 const AI_VOICES = [
@@ -86,6 +95,17 @@ export const SettingsTab: React.FC = () => {
   const [autoBackupEnabled, setAutoBackupEnabled] = useState<boolean>(true);
   const [autoBackupTime, setAutoBackupTime] = useState<string>("03:00");
 
+  // Mikrofon & Sprache State
+  const [chatMicEnabled, setChatMicEnabled] = useState<boolean>(getCachedMicEnabled);
+  const [preferredMicId, setPreferredMicId] = useState<string>(getCachedMicDeviceId);
+  const [voiceAutoListen, setVoiceAutoListen] = useState<boolean>(getCachedVoiceAutoListen);
+  const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
+  const [micPermission, setMicPermission] = useState<"granted" | "prompt" | "denied" | "unknown">(
+    "unknown"
+  );
+  const [testingMic, setTestingMic] = useState<boolean>(false);
+  const [micTestLevel, setMicTestLevel] = useState<number>(0);
+
   // Feedback / Busy States
   const [savingApi, setSavingApi] = useState<boolean>(false);
   const [testingKey, setTestingKey] = useState<boolean>(false);
@@ -125,7 +145,134 @@ export const SettingsTab: React.FC = () => {
     setAiVoice(settings.ai_voice);
     setAutoBackupEnabled(settings.auto_backup_enabled);
     setAutoBackupTime(settings.auto_backup_time);
+    if (settings.chat_mic_enabled !== undefined) {
+      setChatMicEnabled(settings.chat_mic_enabled);
+      setCachedMicEnabled(settings.chat_mic_enabled);
+    }
+    if (settings.preferred_mic_device_id !== undefined) {
+      setPreferredMicId(settings.preferred_mic_device_id);
+      setCachedMicDeviceId(settings.preferred_mic_device_id);
+    }
+    if (settings.voice_auto_listen !== undefined) {
+      setVoiceAutoListen(settings.voice_auto_listen);
+      setCachedVoiceAutoListen(settings.voice_auto_listen);
+    }
   }, [settings]);
+
+  const refreshMicDevicesAndPermission = useCallback(async (requestAccess = false) => {
+    try {
+      if (navigator.permissions && "query" in navigator.permissions) {
+        try {
+          const perm = await navigator.permissions.query({
+            name: "microphone" as PermissionName,
+          });
+          setMicPermission(perm.state);
+        } catch {
+          // Safari/einige Browser unterstützen microphone-Query nicht
+        }
+      }
+
+      if (requestAccess && navigator.mediaDevices?.getUserMedia) {
+        const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+        tmp.getTracks().forEach((t) => t.stop());
+        setMicPermission("granted");
+      }
+
+      if (navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const inputs = devices.filter((d) => d.kind === "audioinput");
+        setMicDevices(inputs);
+        if (inputs.some((d) => Boolean(d.label))) {
+          setMicPermission("granted");
+        }
+      }
+    } catch {
+      setMicPermission("denied");
+      showToast(
+        "err",
+        "Mikrofon-Zugriff wurde blockiert oder erfordert HTTPS (z. B. via Tailscale Serve)."
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshMicDevicesAndPermission(false);
+  }, [refreshMicDevicesAndPermission]);
+
+  const handleSaveMicConfig = async (
+    nextEnabled: boolean,
+    nextDeviceId: string,
+    nextAutoListen: boolean
+  ) => {
+    setChatMicEnabled(nextEnabled);
+    setPreferredMicId(nextDeviceId);
+    setVoiceAutoListen(nextAutoListen);
+    setCachedMicEnabled(nextEnabled);
+    setCachedMicDeviceId(nextDeviceId);
+    setCachedVoiceAutoListen(nextAutoListen);
+    try {
+      await saveSettings({
+        chat_mic_enabled: nextEnabled,
+        preferred_mic_device_id: nextDeviceId,
+        voice_auto_listen: nextAutoListen,
+      });
+      showToast("ok", "Mikrofon- & Spracheinstellungen gespeichert.");
+    } catch {
+      // lokal bereits gespeichert
+    }
+  };
+
+  const handleTestMicrophone = async () => {
+    if (testingMic) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      showToast("err", "Mikrofon-API wird in diesem Browser/Kontext nicht unterstützt.");
+      return;
+    }
+    setTestingMic(true);
+    setMicTestLevel(0);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: preferredMicId ? { deviceId: { ideal: preferredMicId } } : true,
+      });
+      setMicPermission("granted");
+      await refreshMicDevicesAndPermission(false);
+
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+
+      const startMs = Date.now();
+      const timer = window.setInterval(() => {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / data.length);
+        setMicTestLevel(Math.min(100, Math.round(rms * 320)));
+
+        if (Date.now() - startMs >= 4500) {
+          window.clearInterval(timer);
+          stream.getTracks().forEach((t) => t.stop());
+          void ctx.close().catch(() => undefined);
+          setTestingMic(false);
+          setMicTestLevel(0);
+          showToast("ok", "Mikrofon-Test abgeschlossen.");
+        }
+      }, 80);
+    } catch {
+      setMicPermission("denied");
+      setTestingMic(false);
+      showToast("err", "Mikrofon-Test fehlgeschlagen. Bitte Berechtigung im Browser prüfen.");
+    }
+  };
 
   const handleSaveApiAndServices = async () => {
     setSavingApi(true);
@@ -425,6 +572,142 @@ export const SettingsTab: React.FC = () => {
                     {preset.label}
                   </button>
                 ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* ==================== 1B. MIKROFON & SPRACHE ==================== */}
+        <section
+          id="settings-sec-mikrofon"
+          className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-zinc-800">
+            <div className="flex items-center gap-2.5">
+              <Mic className="h-5 w-5 text-indigo-500" />
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
+                  Mikrofon & Sprache (Chat-Diktat & Atlas Voice)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  Eingabegerät auswählen, Browser-Berechtigung prüfen und Mikrofonpegel testen
+                </p>
+              </div>
+            </div>
+
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${
+                micPermission === "granted"
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : micPermission === "denied"
+                  ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                  : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+              }`}
+            >
+              {micPermission === "granted"
+                ? "Berechtigung erteilt"
+                : micPermission === "denied"
+                ? "Berechtigung blockiert"
+                : "Berechtigung noch offen"}
+            </span>
+          </div>
+
+          <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-zinc-300">
+                  Bevorzugtes Mikrofon-Eingabegerät
+                </label>
+                <div className="flex gap-2">
+                  <select
+                    value={preferredMicId}
+                    onChange={(e) =>
+                      void handleSaveMicConfig(chatMicEnabled, e.target.value, voiceAutoListen)
+                    }
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                  >
+                    <option value="">System-Standard-Mikrofon</option>
+                    {micDevices.map((dev, idx) => (
+                      <option key={dev.deviceId || idx} value={dev.deviceId}>
+                        {dev.label || `Mikrofon ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void refreshMicDevicesAndPermission(true)}
+                    className="shrink-0 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                  >
+                    Geräte laden
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
+                  <span className="font-semibold text-slate-800 dark:text-zinc-200">
+                    Mikrofon-Diktierbutton im Text-Chat anzeigen
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={chatMicEnabled}
+                    onChange={(e) =>
+                      void handleSaveMicConfig(e.target.checked, preferredMicId, voiceAutoListen)
+                    }
+                    className="h-4 w-4 rounded accent-indigo-600"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
+                  <span className="font-semibold text-slate-800 dark:text-zinc-200">
+                    Atlas Voice: Nach Antwort automatisch wieder zuhören
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={voiceAutoListen}
+                    onChange={(e) =>
+                      void handleSaveMicConfig(chatMicEnabled, preferredMicId, e.target.checked)
+                    }
+                    className="h-4 w-4 rounded accent-indigo-600"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-zinc-800 dark:bg-zinc-950/50">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                  Live-Mikrofon-Test (4,5 Sek.)
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 dark:text-zinc-400">
+                  Sprich kurz ins ausgewählte Mikrofon, um den Eingangspegel zu prüfen.
+                </p>
+
+                <div className="mt-3 h-3 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-zinc-800">
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-all duration-75"
+                    style={{ width: `${micTestLevel}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-center justify-between">
+                <span className="font-mono text-xs text-slate-500">
+                  Pegel: {micTestLevel}%
+                </span>
+                <button
+                  type="button"
+                  disabled={testingMic}
+                  onClick={() => void handleTestMicrophone()}
+                  className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {testingMic ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
+                  <span>{testingMic ? "Test läuft…" : "Mikrofon testen"}</span>
+                </button>
               </div>
             </div>
           </div>

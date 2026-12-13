@@ -28,6 +28,12 @@ export interface GeminiModelInfo {
   output_eur_per_1m: number;
 }
 
+export interface ChatAttachmentPayload {
+  filename: string;
+  mime_type: string;
+  data_base64: string;
+}
+
 export interface ChatMessageItem {
   id: string;
   role: "user" | "model";
@@ -123,6 +129,9 @@ export interface AppSettings {
   gdrive_token_expires_at?: string | null;
   ai_name: string;
   ai_voice: string;
+  chat_mic_enabled?: boolean;
+  preferred_mic_device_id?: string;
+  voice_auto_listen?: boolean;
   sync_mode: "auto" | "manual";
   last_sync_at: string | null;
   sync_status: string;
@@ -145,6 +154,9 @@ export interface SettingsUpdatePayload {
   gdrive_folder_id?: string;
   ai_name?: string;
   ai_voice?: string;
+  chat_mic_enabled?: boolean;
+  preferred_mic_device_id?: string;
+  voice_auto_listen?: boolean;
   sync_mode?: "auto" | "manual";
   auto_backup_enabled?: boolean;
   auto_backup_time?: string;
@@ -330,6 +342,43 @@ export interface MemoryItem {
   source: string;
   created_at: string;
   updated_at: string;
+}
+
+export type MemoryFactCategory =
+  | "person"
+  | "studium"
+  | "praeferenz"
+  | "projekt"
+  | "allgemein";
+
+export type MemoryFactSource =
+  | "auto_chat"
+  | "auto_voice"
+  | "manual"
+  | "gemini_import";
+
+export interface MemoryFact {
+  id: string;
+  category: MemoryFactCategory;
+  content: string;
+  source: MemoryFactSource;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryImportResponse {
+  added: number;
+  updated: number;
+  skipped_duplicates: number;
+  items: MemoryFact[];
+}
+
+export interface VoiceTurnResponse {
+  reply: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_eur: number;
 }
 
 export interface KnowledgeGraphNode {

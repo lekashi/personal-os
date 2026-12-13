@@ -1,12 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Cloud,
   Cpu,
   EyeOff,
+  FileText,
   HardDrive,
   Key,
   Loader2,
+  Mic,
+  MicOff,
+  Paperclip,
   Plus,
   RotateCcw,
   Send,
@@ -16,7 +20,25 @@ import {
 import { useApp } from "../../context/AppContext";
 import { ApiError, api } from "../../services/api";
 import { localChatsStore } from "../../services/localChats";
-import type { ChatMessageItem, GeminiModelInfo, StorageMode } from "../../types";
+import {
+  type BrowserSpeechRecognitionInstance,
+  getCachedMicDeviceId,
+  getCachedMicEnabled,
+  getSpeechRecognitionCtor,
+} from "../../services/microphone";
+import type {
+  ChatAttachmentPayload,
+  ChatMessageItem,
+  GeminiModelInfo,
+  StorageMode,
+} from "../../types";
+import { RichContent } from "../common/RichContent";
+
+interface StagedAttachment {
+  id: string;
+  file: File;
+  previewUrl?: string;
+}
 
 const FALLBACK_MODELS: GeminiModelInfo[] = [
   {
@@ -45,88 +67,24 @@ const FALLBACK_MODELS: GeminiModelInfo[] = [
   },
 ];
 
-/** Leichtgewichtiger, sicherer Markdown-Renderer für Code-Blöcke, Inline-Code & Hervorhebungen */
-const FormattedMessageContent: React.FC<{ content: string }> = ({ content }) => {
-  const segments = useMemo(() => {
-    const parts: Array<{ type: "text" | "code"; lang?: string; value: string }> = [];
-    const fenceRegex = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g;
-    let lastIdx = 0;
-    let match: RegExpExecArray | null;
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || "");
+      const idx = result.indexOf(",");
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error(`Datei ${file.name} konnte nicht gelesen werden.`));
+    reader.readAsDataURL(file);
+  });
+}
 
-    while ((match = fenceRegex.exec(content)) !== null) {
-      if (match.index > lastIdx) {
-        parts.push({ type: "text", value: content.slice(lastIdx, match.index) });
-      }
-      parts.push({
-        type: "code",
-        lang: match[1] || "code",
-        value: match[2].replace(/\n$/, ""),
-      });
-      lastIdx = match.index + match[0].length;
-    }
-    if (lastIdx < content.length) {
-      parts.push({ type: "text", value: content.slice(lastIdx) });
-    }
-    return parts;
-  }, [content]);
-
-  const renderInline = (line: string) => {
-    const tokens = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-    return tokens.map((tok, i) => {
-      if (tok.startsWith("`") && tok.endsWith("`") && tok.length >= 2) {
-        return (
-          <code
-            key={i}
-            className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[0.85em] text-indigo-700 dark:bg-zinc-800 dark:text-indigo-300"
-          >
-            {tok.slice(1, -1)}
-          </code>
-        );
-      }
-      if (tok.startsWith("**") && tok.endsWith("**") && tok.length >= 4) {
-        return (
-          <strong key={i} className="font-semibold">
-            {tok.slice(2, -2)}
-          </strong>
-        );
-      }
-      return <React.Fragment key={i}>{tok}</React.Fragment>;
-    });
-  };
-
-  return (
-    <div className="space-y-2.5 text-sm leading-relaxed">
-      {segments.map((seg, idx) => {
-        if (seg.type === "code") {
-          return (
-            <div
-              key={idx}
-              className="overflow-hidden rounded-xl border border-slate-200 bg-slate-900 text-slate-100 dark:border-zinc-700 dark:bg-zinc-950"
-            >
-              <div className="flex items-center justify-between border-b border-slate-800 bg-slate-950/60 px-3 py-1 text-[11px] font-mono text-slate-400">
-                <span>{seg.lang}</span>
-              </div>
-              <pre className="overflow-x-auto p-3 font-mono text-xs leading-relaxed">
-                <code>{seg.value}</code>
-              </pre>
-            </div>
-          );
-        }
-
-        return (
-          <div key={idx} className="whitespace-pre-wrap break-words">
-            {seg.value.split("\n").map((line, lineIdx, arr) => (
-              <React.Fragment key={lineIdx}>
-                {renderInline(line)}
-                {lineIdx < arr.length - 1 && "\n"}
-              </React.Fragment>
-            ))}
-          </div>
-        );
-      })}
-    </div>
-  );
-};
+function formatSizeShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export const ChatTab: React.FC = () => {
   const {
@@ -152,17 +110,29 @@ export const ChatTab: React.FC = () => {
   );
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [input, setInput] = useState<string>("");
+  const [stagedAttachments, setStagedAttachments] = useState<StagedAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [errorBanner, setErrorBanner] = useState<{ message: string; code?: string } | null>(
     null
   );
 
+  // Voice-to-Text Diktierfunktion State
+  const [isDictating, setIsDictating] = useState<boolean>(false);
+  const [interimTranscript, setInterimTranscript] = useState<string>("");
+  const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
+  const micHoldStreamRef = useRef<MediaStream | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const skipNextCloudFetchRef = useRef<string | null>(null);
 
-  // Offizielle Modelle vom Backend laden
+  const micEnabled =
+    settings?.chat_mic_enabled !== undefined
+      ? settings.chat_mic_enabled
+      : getCachedMicEnabled();
+
   useEffect(() => {
     api
       .getGeminiModels()
@@ -178,7 +148,6 @@ export const ChatTab: React.FC = () => {
     }
   }, [settings?.default_gemini_model, messages.length]);
 
-  // Konversation laden, wenn Speicher-Modus oder aktive Chat-ID wechselt
   useEffect(() => {
     setErrorBanner(null);
 
@@ -198,7 +167,6 @@ export const ChatTab: React.FC = () => {
       return;
     }
 
-    // Cloud-Modus
     if (!activeCloudChatId) {
       setMessages([]);
       return;
@@ -230,10 +198,21 @@ export const ChatTab: React.FC = () => {
     };
   }, [chatStorageMode, activeCloudChatId, activeLocalChatId, incognitoResetCounter]);
 
-  // Automatisch zur neuesten Nachricht scrollen
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isStreaming]);
+
+  // Aufräumen beim Verlassen des Tabs
+  useEffect(() => {
+    return () => {
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      micHoldStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   const geminiConfigured = systemStatus?.gemini_configured ?? true;
 
@@ -253,12 +232,174 @@ export const ChatTab: React.FC = () => {
     setIsStreaming(false);
   };
 
+  // ==================== DATEI-ANHÄNGE (+) ====================
+  const handleFilesSelected = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: StagedAttachment[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f.size > 25 * 1024 * 1024) {
+        setErrorBanner({
+          message: `Datei „${f.name}“ ist größer als 25 MB. Bitte wähle eine kleinere Datei.`,
+        });
+        continue;
+      }
+      const isImg = f.type.startsWith("image/");
+      added.push({
+        id: `${Date.now()}_${i}_${f.name}`,
+        file: f,
+        previewUrl: isImg ? URL.createObjectURL(f) : undefined,
+      });
+    }
+    setStagedAttachments((prev) => [...prev, ...added]);
+  };
+
+  const removeAttachment = (id: string) => {
+    setStagedAttachments((prev) => {
+      const target = prev.find((a) => a.id === id);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  // ==================== MIKROFON-DIKTIERFUNKTION (de-DE, MANUELLES ABSENDEN) ====================
+  const stopDictation = () => {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    recognitionRef.current = null;
+    micHoldStreamRef.current?.getTracks().forEach((t) => t.stop());
+    micHoldStreamRef.current = null;
+    setIsDictating(false);
+    setInterimTranscript("");
+  };
+
+  const toggleDictation = async () => {
+    if (isDictating) {
+      stopDictation();
+      return;
+    }
+
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (!SpeechCtor) {
+      setErrorBanner({
+        message:
+          "Dein Browser unterstützt keine integrierte Spracherkennung (Web Speech API). Bitte nutze Chrome, Edge oder Samsung Internet.",
+      });
+      return;
+    }
+
+    setErrorBanner(null);
+
+    // Gewähltes Mikrofon-Gerät aus Einstellungen aktivieren (fordert ggf. Berechtigung an)
+    const preferredDeviceId =
+      settings?.preferred_mic_device_id || getCachedMicDeviceId();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : true,
+      });
+      micHoldStreamRef.current = stream;
+    } catch {
+      setErrorBanner({
+        message:
+          "Mikrofon-Berechtigung fehlt oder blockiert. Prüfe ‚Einstellungen → Mikrofon & Sprache‘.",
+      });
+      return;
+    }
+
+    const rec = new SpeechCtor();
+    rec.lang = "de-DE";
+    rec.continuous = true;
+    rec.interimResults = true;
+
+    rec.onresult = (ev) => {
+      let finalChunk = "";
+      let interimChunk = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const txt = res[0]?.transcript || "";
+        if (res.isFinal) {
+          finalChunk += txt;
+        } else {
+          interimChunk += txt;
+        }
+      }
+      if (finalChunk.trim()) {
+        setInput((prev) => {
+          const spacer = prev.trim().length > 0 && !prev.endsWith(" ") ? " " : "";
+          return `${prev}${spacer}${finalChunk.trim()}`;
+        });
+      }
+      setInterimTranscript(interimChunk.trim());
+    };
+
+    rec.onerror = (ev) => {
+      if (ev.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+        setErrorBanner({
+          message: `Spracherkennung meldete einen Fehler (${ev.error}).`,
+        });
+      }
+      stopDictation();
+    };
+
+    rec.onend = () => {
+      micHoldStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micHoldStreamRef.current = null;
+      setIsDictating(false);
+      setInterimTranscript("");
+    };
+
+    try {
+      recognitionRef.current = rec;
+      rec.start();
+      setIsDictating(true);
+    } catch {
+      stopDictation();
+    }
+  };
+
   const handleSend = async (customPrompt?: string) => {
+    if (isDictating) stopDictation();
+
     const promptText = (customPrompt ?? input).trim();
-    if (!promptText || isStreaming) return;
+    const filesToSend = customPrompt ? [] : stagedAttachments;
+    if ((!promptText && filesToSend.length === 0) || isStreaming) return;
 
     setErrorBanner(null);
     setInput("");
+
+    let encodedAttachments: ChatAttachmentPayload[] = [];
+    try {
+      encodedAttachments = await Promise.all(
+        filesToSend.map(async (item) => ({
+          filename: item.file.name,
+          mime_type: item.file.type || "application/octet-stream",
+          data_base64: await fileToBase64(item.file),
+        }))
+      );
+    } catch (err) {
+      setErrorBanner({
+        message: err instanceof Error ? err.message : "Anhang konnte nicht gelesen werden.",
+      });
+      setInput(promptText);
+      return;
+    }
+
+    // Preview-URLs freigeben und Chips leeren
+    filesToSend.forEach((a) => {
+      if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+    });
+    if (!customPrompt) setStagedAttachments([]);
+
+    const attachmentLabel =
+      encodedAttachments.length > 0
+        ? `${encodedAttachments.map((a) => `📎 ${a.filename}`).join("  ")}${
+            promptText ? "\n\n" : ""
+          }`
+        : "";
+    const displayUserContent = `${attachmentLabel}${promptText}`.trim();
 
     const nowIso = new Date().toISOString();
     const tempUserId = `u_${Date.now()}`;
@@ -272,7 +413,7 @@ export const ChatTab: React.FC = () => {
     const userMsg: ChatMessageItem = {
       id: tempUserId,
       role: "user",
-      content: promptText,
+      content: displayUserContent,
       model: selectedModel,
       created_at: nowIso,
     };
@@ -301,6 +442,7 @@ export const ChatTab: React.FC = () => {
           storage_mode: chatStorageMode,
           chat_id: chatStorageMode === "cloud" ? activeCloudChatId : null,
           history: chatStorageMode === "cloud" ? [] : priorHistory,
+          attachments: encodedAttachments,
         },
         {
           onSession: (newChatId) => {
@@ -333,7 +475,6 @@ export const ChatTab: React.FC = () => {
               })
             );
 
-            // Im lokalen Modus ausschließlich im Browser (localStorage) persistieren
             if (chatStorageMode === "local") {
               const targetLocalId = activeLocalChatId || "";
               const savedSession = localChatsStore.appendMessages(
@@ -342,7 +483,7 @@ export const ChatTab: React.FC = () => {
                 [
                   {
                     role: "user",
-                    content: promptText,
+                    content: displayUserContent,
                     model: selectedModel,
                     input_tokens: meta.input_tokens,
                   },
@@ -374,7 +515,6 @@ export const ChatTab: React.FC = () => {
           ? err
           : new ApiError("Unbekannter Fehler bei der Anfrage.");
       setErrorBanner({ message: apiErr.message, code: apiErr.code });
-      // Leeren Assistenten-Platzhalter wieder entfernen, falls noch kein Text gestreamt wurde
       if (!streamedText) {
         setMessages((prev) => prev.filter((m) => m.id !== tempModelId));
         setInput(promptText);
@@ -398,7 +538,6 @@ export const ChatTab: React.FC = () => {
     <div className="flex h-full flex-col bg-slate-50 dark:bg-zinc-950">
       {/* Obere Chat-Steuerleiste: Modell-Dropdown & 3 Speicher-Modi */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/70">
-        {/* Modell-Auswahl */}
         <div className="flex items-center gap-2">
           <label
             htmlFor="gemini-model-select"
@@ -426,13 +565,11 @@ export const ChatTab: React.FC = () => {
           )}
         </div>
 
-        {/* Speicher-Modi Umschalter: Cloud-Chat | Lokaler Chat | Inkognito („Nicht speichern“) */}
         <div className="flex flex-wrap items-center gap-1.5">
           <div className="flex items-center rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-zinc-800 dark:bg-zinc-800/80">
             <button
               type="button"
               onClick={() => handleModeSwitch("cloud")}
-              title="In Backend-SQLite speichern & geräteübergreifend synchronisieren"
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                 chatStorageMode === "cloud"
                   ? "bg-indigo-600 text-white shadow-sm"
@@ -446,7 +583,6 @@ export const ChatTab: React.FC = () => {
             <button
               type="button"
               onClick={() => handleModeSwitch("local")}
-              title="Ausschließlich lokal in diesem Browser speichern (localStorage)"
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                 chatStorageMode === "local"
                   ? "bg-emerald-600 text-white shadow-sm"
@@ -460,7 +596,6 @@ export const ChatTab: React.FC = () => {
             <button
               type="button"
               onClick={() => handleModeSwitch("incognito")}
-              title="Nicht speichern: Verlauf wird beim Schließen oder Neuladen verworfen"
               className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                 chatStorageMode === "incognito"
                   ? "bg-amber-600 text-white shadow-sm"
@@ -476,7 +611,6 @@ export const ChatTab: React.FC = () => {
             <button
               type="button"
               onClick={handleClearIncognito}
-              title="Flüchtigen Verlauf sofort verwerfen"
               className="flex items-center gap-1 rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -486,14 +620,13 @@ export const ChatTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Warnhinweis falls noch kein Gemini API Key im Backend gespeichert ist */}
       {!geminiConfigured && (
         <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
           <div className="flex items-center gap-2.5">
             <Key className="h-4 w-4 shrink-0 text-amber-500" />
             <span>
-              <strong>Kein Gemini API Key hinterlegt:</strong> Um den KI-Chat zu nutzen, speichere
-              bitte deinen Google Gemini API Key in den Einstellungen.
+              <strong>Kein Gemini API Key hinterlegt:</strong> Bitte speichere deinen Google Gemini
+              API Key in den Einstellungen.
             </span>
           </div>
           <button
@@ -509,13 +642,12 @@ export const ChatTab: React.FC = () => {
         </div>
       )}
 
-      {/* Fehler-Banner */}
       {errorBanner && (
         <div className="mx-4 mt-3 flex items-start justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
             <div>
-              <p className="font-semibold">Anfrage fehlgeschlagen</p>
+              <p className="font-semibold">Hinweis</p>
               <p className="mt-0.5 opacity-90">{errorBanner.message}</p>
               {(errorBanner.code === "MISSING_API_KEY" ||
                 errorBanner.code === "INVALID_API_KEY") && (
@@ -574,26 +706,23 @@ export const ChatTab: React.FC = () => {
               <h2 className="text-lg font-bold text-slate-900 dark:text-zinc-100">
                 {settings?.ai_name || "Atlas"} ·{" "}
                 {chatStorageMode === "cloud"
-                  ? "Cloud-Synchronisierter Chat"
+                  ? "Cloud-Chat mit Auto-Gedächtnis"
                   : chatStorageMode === "local"
                   ? "Lokaler Geräte-Chat"
                   : "Inkognito-Modus (Nicht speichern)"}
               </h2>
 
               <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500 sm:text-sm dark:text-zinc-400">
-                {chatStorageMode === "cloud"
-                  ? "Dieser Chat wird sicher in deiner eigenen SQLite-Datenbank gespeichert und steht auf PC & Galaxy Tab S8 bereit."
-                  : chatStorageMode === "local"
-                  ? "Verlauf verbleibt ausschließlich im lokalen Browser-Speicher dieses Geräts. Es werden keine Nachrichten auf dem Server abgelegt."
-                  : "Keinerlei Verlaufsspeicherung in Datenbank oder Browser – beim Schließen oder Neuladen ist alles sofort verschwunden."}
+                Nutze <strong>+</strong> links für PDFs, Fotos, Audio & Code-Dateien oder das{" "}
+                <strong>Mikrofon</strong> rechts zum Diktieren (de-DE).
               </p>
 
               <div className="mt-6 grid w-full max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
                 {[
                   "Strukturiere meinen heutigen Lern- und Arbeitsplan",
-                  "Erkläre mir ein komplexes Konzept aus dem Studium Schritt für Schritt",
-                  "Hilf mir beim Debugging eines Docker- oder Python-Problems",
-                  "Fasse mir die wichtigsten Punkte eines Themas prägnant zusammen",
+                  "Merk dir, dass ich dieses Semester intensiv für meine Klausuren lerne",
+                  "Analysiere eine angehängte PDF-Datei oder ein Foto",
+                  "Fasse mir die wichtigsten Konzepte eines Themas zusammen",
                 ].map((suggestion) => (
                   <button
                     key={suggestion}
@@ -634,7 +763,13 @@ export const ChatTab: React.FC = () => {
                     )}
 
                     {msg.content ? (
-                      <FormattedMessageContent content={msg.content} />
+                      isUser ? (
+                        <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                          {msg.content}
+                        </div>
+                      ) : (
+                        <RichContent content={msg.content} />
+                      )
                     ) : (
                       <div className="flex items-center gap-2 py-1 text-xs text-slate-400 dark:text-zinc-500">
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
@@ -642,7 +777,7 @@ export const ChatTab: React.FC = () => {
                       </div>
                     )}
 
-                    {(msg.input_tokens || msg.output_tokens) ? (
+                    {msg.input_tokens || msg.output_tokens ? (
                       <div
                         className={`mt-2 text-right text-[10px] ${
                           isUser
@@ -667,54 +802,140 @@ export const ChatTab: React.FC = () => {
         </div>
       </div>
 
-      {/* Eingabebereich unten */}
+      {/* Eingabebereich unten: Vorschau-Chips + Links (+) Anhänge | Textfeld | Rechts Mikrofon & Senden */}
       <div className="border-t border-slate-200 bg-white p-3 sm:px-4 dark:border-zinc-800 dark:bg-zinc-900/90">
-        <div className="mx-auto flex max-w-3xl items-end gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              if (chatStorageMode === "cloud") setActiveCloudChatId(null);
-              else if (chatStorageMode === "local") setActiveLocalChatId(null);
-              else setMessages([]);
-            }}
-            disabled={isStreaming}
-            title="Neuen Chat beginnen"
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:bg-slate-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-          >
-            <Plus className="h-5 w-5" />
-          </button>
-
-          <div className="relative flex-1">
-            <textarea
-              rows={1}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={`Nachricht an ${settings?.ai_name || "Atlas"} (${selectedModel})…`}
-              className="max-h-36 min-h-[44px] w-full resize-y rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-indigo-500 focus:bg-white dark:border-zinc-700 dark:bg-zinc-800/90 dark:text-zinc-100 dark:focus:border-indigo-500 dark:focus:bg-zinc-800"
-            />
-          </div>
-
-          {isStreaming ? (
-            <button
-              type="button"
-              onClick={handleStopStream}
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-500"
-            >
-              <X className="h-4 w-4" />
-              <span>Stopp</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void handleSend()}
-              disabled={!input.trim()}
-              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm shadow-indigo-500/20 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Send className="h-4 w-4" />
-              <span className="hidden sm:inline">Senden</span>
-            </button>
+        <div className="mx-auto max-w-3xl space-y-2">
+          {/* Ausgewählte Datei-Anhänge als Chips über dem Eingabefeld */}
+          {stagedAttachments.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {stagedAttachments.map((att) => (
+                <div
+                  key={att.id}
+                  className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 py-1 pl-2 pr-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-800"
+                >
+                  {att.previewUrl ? (
+                    <img
+                      src={att.previewUrl}
+                      alt={att.file.name}
+                      className="h-6 w-6 rounded object-cover"
+                    />
+                  ) : (
+                    <FileText className="h-4 w-4 text-indigo-500" />
+                  )}
+                  <div className="max-w-[160px] truncate font-medium text-slate-700 dark:text-zinc-200">
+                    {att.file.name}
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    {formatSizeShort(att.file.size)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeAttachment(att.id)}
+                    title="Anhang entfernen"
+                    className="rounded-lg p-0.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-500"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
+
+          {/* Live-Diktat Zwischenanzeige */}
+          {isDictating && (
+            <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+              <span className="font-semibold">Diktierfunktion aktiv (de-DE)</span>
+              {interimTranscript && (
+                <span className="truncate italic opacity-85">„{interimTranscript}…“</span>
+              )}
+              <span className="ml-auto text-[11px] opacity-80">
+                Klicke erneut aufs Mikrofon zum Stoppen
+              </span>
+            </div>
+          )}
+
+          <div className="flex items-end gap-2">
+            {/* Verstecktes Datei-Input für beliebige Anhänge */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                handleFilesSelected(e.target.files);
+                e.target.value = "";
+              }}
+            />
+
+            {/* Ganz links: +-Button für Datei-Anhänge (PDF, Foto, Audio, Text/Code) */}
+            <button
+              type="button"
+              disabled={isStreaming}
+              onClick={() => fileInputRef.current?.click()}
+              title="Dateien anhängen (PDF, Fotos, Audio, Code/Text)"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 transition hover:border-indigo-400 hover:bg-indigo-50 hover:text-indigo-600 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:border-indigo-500 dark:hover:text-indigo-400"
+            >
+              {stagedAttachments.length > 0 ? (
+                <Paperclip className="h-5 w-5 text-indigo-500" />
+              ) : (
+                <Plus className="h-5 w-5" />
+              )}
+            </button>
+
+            <div className="relative flex-1">
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={`Nachricht an ${settings?.ai_name || "Atlas"} (${selectedModel})…`}
+                className="max-h-36 min-h-[44px] w-full resize-y rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-indigo-500 focus:bg-white dark:border-zinc-700 dark:bg-zinc-800/90 dark:text-zinc-100 dark:focus:border-indigo-500 dark:focus:bg-zinc-800"
+              />
+            </div>
+
+            {/* Rechts neben Senden: Mikrofon-Diktierbutton (Start/Stopp, manuelles Absenden) */}
+            {micEnabled && (
+              <button
+                type="button"
+                disabled={isStreaming}
+                onClick={() => void toggleDictation()}
+                title={
+                  isDictating
+                    ? "Diktat stoppen (Text bleibt zum Prüfen im Eingabefeld)"
+                    : "Spracheingabe starten (de-DE, wird ins Textfeld diktiert)"
+                }
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
+                  isDictating
+                    ? "animate-pulse border-rose-500 bg-rose-600 text-white shadow-md shadow-rose-500/30"
+                    : "border-slate-200 bg-slate-50 text-slate-600 hover:border-indigo-400 hover:text-indigo-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:border-indigo-500 dark:hover:text-indigo-400"
+                }`}
+              >
+                {isDictating ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+              </button>
+            )}
+
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={handleStopStream}
+                className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-500"
+              >
+                <X className="h-4 w-4" />
+                <span>Stopp</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleSend()}
+                disabled={!input.trim() && stagedAttachments.length === 0}
+                className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-indigo-600 px-4 text-sm font-semibold text-white shadow-sm shadow-indigo-500/20 transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Send className="h-4 w-4" />
+                <span className="hidden sm:inline">Senden</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

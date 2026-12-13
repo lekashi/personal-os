@@ -6,10 +6,9 @@ from sqlalchemy import Engine, text
 
 logger = logging.getLogger("personal_os.migrations")
 
-# Nicht-destruktive Spalten-Migrationen für bestehende Tabellen, falls ältere DBs erweitert werden
 COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("study_courses", "script_extracted_text", "TEXT NOT NULL DEFAULT ''"),
-    ("study_courses", "drive_file_id", " VARCHAR(128)"),
+    ("study_courses", "drive_file_id", "VARCHAR(128)"),
     ("lecture_sessions", "session_pdf_filename", "VARCHAR(255)"),
     ("lecture_sessions", "session_pdf_path", "TEXT"),
     ("lecture_sessions", "notes", "TEXT NOT NULL DEFAULT ''"),
@@ -20,8 +19,10 @@ COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
 def run_schema_migrations(engine: Engine) -> None:
     """
     Führt idempotente Schema-Erweiterungen auf /app/data/personal_os.db aus,
-    ohne bestehende Phase-1-Tabellen, Chats, Termine oder gespeicherte API-Keys zu überschreiben.
+    ohne bestehende Daten oder gespeicherte API-Keys zu überschreiben.
     """
+    now_iso = datetime.now(timezone.utc).isoformat()
+
     with engine.begin() as conn:
         for table_name, col_name, col_def in COLUMN_MIGRATIONS:
             table_exists = conn.execute(
@@ -39,7 +40,46 @@ def run_schema_migrations(engine: Engine) -> None:
                 logger.info("Migration: Füge Spalte %s.%s hinzu", table_name, col_name)
                 conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
 
-        # Migrations-Version protokollieren
+        # Einmalige Übernahme bestehender memory_items in die neue memories-Tabelle (falls memories noch leer)
+        has_memories = conn.execute(
+            text("SELECT name FROM sqlite_master WHERE type='table' AND name='memories'")
+        ).fetchone()
+        has_legacy = conn.execute(
+            text("SELECT name FROM sqlite_master WHERE type='table' AND name='memory_items'")
+        ).fetchone()
+        if has_memories and has_legacy:
+            mem_count = conn.execute(text("SELECT COUNT(*) FROM memories")).scalar() or 0
+            if mem_count == 0:
+                legacy_rows = conn.execute(
+                    text("SELECT id, title, content, category, source, created_at, updated_at FROM memory_items")
+                ).fetchall()
+                cat_map = {
+                    "study": "studium",
+                    "preference": "praeferenz",
+                    "project": "projekt",
+                    "goal": "person",
+                    "knowledge": "allgemein",
+                }
+                for row in legacy_rows:
+                    lid, ltitle, lcontent, lcat, lsrc, lcreated, lupdated = row
+                    combined = f"{ltitle}: {lcontent}" if ltitle and ltitle not in lcontent else lcontent
+                    mapped_cat = cat_map.get(str(lcat or "").lower(), "allgemein")
+                    mapped_src = "auto_voice" if lsrc == "voice_agent" else "manual"
+                    conn.execute(
+                        text(
+                            "INSERT OR IGNORE INTO memories (id, category, content, source, created_at, updated_at) "
+                            "VALUES (:id, :cat, :content, :src, :c, :u)"
+                        ),
+                        {
+                            "id": lid,
+                            "cat": mapped_cat,
+                            "content": combined,
+                            "src": mapped_src,
+                            "c": lcreated or now_iso,
+                            "u": lupdated or now_iso,
+                        },
+                    )
+
         mig_table = conn.execute(
             text("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
         ).fetchone()
@@ -52,6 +92,17 @@ def run_schema_migrations(engine: Engine) -> None:
                 {
                     "v": "2026_12_phase2_atlas_v1",
                     "d": "Phase 2 Tabellen für Drive-Sync, Studium, Formeln, Quiz, Briefing & Gedächtnis",
-                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "ts": now_iso,
+                },
+            )
+            conn.execute(
+                text(
+                    "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) "
+                    "VALUES (:v, :d, :ts)"
+                ),
+                {
+                    "v": "2026_12_phase3_memory_voice_v1",
+                    "d": "Phase 3 memories Tabelle für automatisches Langzeitgedächtnis & Gemini-Import",
+                    "ts": now_iso,
                 },
             )

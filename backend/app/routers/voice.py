@@ -7,15 +7,25 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
+from sqlalchemy.orm import Session
 
-from ..config import GEMINI_LIVE_MODELS
-from ..database import SessionLocal
-from ..models import CalendarEvent, MemoryItem
+from ..config import GEMINI_LIVE_MODELS, normalize_gemini_model
+from ..database import SessionLocal, get_db
+from ..models import CalendarEvent, Memory
+from ..schemas import VoiceTurnRequest, VoiceTurnResponse
 from ..services.context_service import format_context_prompt_block
-from ..services.gemini_service import log_api_usage
+from ..services.gemini_service import (
+    GeminiServiceError,
+    _build_contents,
+    _extract_usage_tokens,
+    _translate_sdk_error,
+    get_client_and_system_prompt,
+    log_api_usage,
+)
+from ..services.memory_service import schedule_memory_extraction
 from ..services.settings_service import (
     get_raw_settings_map,
     resolve_gemini_api_key,
@@ -125,16 +135,18 @@ def _execute_voice_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             return {"ok": True, "result": f"Routine '{ev.title}' als erledigt abgehakt."}
 
         if name == "save_memory_fact":
-            mem = MemoryItem(
-                title=str(args.get("title") or "Sprachnotiz").strip(),
-                content=str(args.get("content") or "").strip(),
-                category="knowledge",
-                source="voice_agent",
+            title = str(args.get("title") or "").strip()
+            content = str(args.get("content") or "").strip()
+            full_fact = f"{title}: {content}" if title and title not in content else content
+            mem = Memory(
+                category="allgemein",
+                content=full_fact or "Sprachnotiz",
+                source="auto_voice",
             )
             db.add(mem)
             db.commit()
             touch_auto_sync(db)
-            return {"ok": True, "result": f"Notiz '{mem.title}' im Gedächtnis gespeichert."}
+            return {"ok": True, "result": f"Fakt im Langzeitgedächtnis gespeichert: {full_fact}"}
 
     return {"ok": False, "result": f"Unbekanntes Tool: {name}"}
 
@@ -158,6 +170,76 @@ def _build_live_config(voice_name: str, system_prompt: str) -> types.LiveConnect
         kwargs["output_audio_transcription"] = types.AudioTranscriptionConfig()
 
     return types.LiveConnectConfig(**kwargs)
+
+
+@router.post("/turn", response_model=VoiceTurnResponse)
+def post_voice_conversation_turn(
+    payload: VoiceTurnRequest,
+    db: Session = Depends(get_db),
+) -> VoiceTurnResponse:
+    """
+    Flüssiger Hochdeutsch-Sprachchat-Turn:
+    Injiziert automatisch das gesamte Langzeitgedächtnis + Kalender-/Studium-Kontext,
+    antwortet in sauberem, sprechfreundlichem Hochdeutsch (de-DE) und triggert Auto-Memory im Hintergrund.
+    """
+    user_msg = payload.message.strip()
+    if not user_msg:
+        raise HTTPException(status_code=422, detail="Spracheingabe darf nicht leer sein.")
+
+    raw = get_raw_settings_map(db)
+    ai_name = raw.get("ai_name") or "Atlas"
+    model = normalize_gemini_model(payload.model or raw.get("default_gemini_model"))
+    os_context = format_context_prompt_block(db)
+
+    voice_system_prompt = (
+        f"{os_context}\n\n"
+        f"SPRACHCHAT-REGELN FÜR {ai_name.upper()} (HOCHDEUTSCH de-DE):\n"
+        "- Antworte ausschließlich in natürlichem, flüssigem, akzentfreiem Hochdeutsch (de-DE).\n"
+        "- Deine Antwort wird direkt laut vorgelesen: Verwende KEINE Markdown-Symbole (*, **, #, ```), "
+        "keine Aufzählungszeichen und keine rohen URLs. Formuliere stattdessen klare, gut hörbare Sätze.\n"
+        "- Fasse dich angenehm kompakt (2–5 Sätze), außer der Nutzer bittet ausdrücklich um eine ausführliche Erklärung.\n"
+        "- Nutze dein Langzeitgedächtnis sowie Kalender- und Studieninfos selbstverständlich mit."
+    )
+
+    try:
+        client, _ = get_client_and_system_prompt(db, include_memory=False)
+        contents, prompt_chars = _build_contents(payload.history, user_msg)
+        resp = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=voice_system_prompt,
+                temperature=0.55,
+            ),
+        )
+    except GeminiServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"message": exc.message, "code": exc.code},
+        ) from exc
+    except Exception as exc:
+        err = _translate_sdk_error(exc)
+        raise HTTPException(
+            status_code=err.status_code,
+            detail={"message": err.message, "code": err.code},
+        ) from exc
+
+    reply_text = (resp.text or "").strip() or "Ich habe dich leider nicht ganz verstanden."
+    in_tok, out_tok = _extract_usage_tokens(
+        getattr(resp, "usage_metadata", None), prompt_chars, reply_text
+    )
+    cost_eur = log_api_usage(db, model, "cloud", in_tok, out_tok)
+
+    # Automatisches Langzeitgedächtnis auch für den Sprachchat
+    schedule_memory_extraction(user_msg, reply_text, source="auto_voice")
+
+    return VoiceTurnResponse(
+        reply=reply_text,
+        model=model,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        estimated_cost_eur=cost_eur,
+    )
 
 
 @router.get("/config")
@@ -313,6 +395,8 @@ async def gemini_live_voice_websocket(websocket: WebSocket) -> None:
 
         async def gemini_to_browser() -> None:
             nonlocal total_in_tokens, total_out_tokens
+            turn_user_parts: list[str] = []
+            turn_model_parts: list[str] = []
             try:
                 while not stop_flag.is_set():
                     async for response in session.receive():
@@ -359,12 +443,14 @@ async def gemini_live_voice_websocket(websocket: WebSocket) -> None:
 
                         in_tr = getattr(sc, "input_transcription", None)
                         if in_tr and getattr(in_tr, "text", None):
+                            turn_user_parts.append(in_tr.text)
                             await websocket.send_json(
                                 {"type": "transcript", "role": "user", "text": in_tr.text}
                             )
 
                         out_tr = getattr(sc, "output_transcription", None)
                         if out_tr and getattr(out_tr, "text", None):
+                            turn_model_parts.append(out_tr.text)
                             await websocket.send_json(
                                 {"type": "transcript", "role": "model", "text": out_tr.text}
                             )
@@ -392,6 +478,12 @@ async def gemini_live_voice_websocket(websocket: WebSocket) -> None:
                                     )
 
                         if getattr(sc, "turn_complete", False):
+                            u_joined = " ".join(turn_user_parts).strip()
+                            m_joined = " ".join(turn_model_parts).strip()
+                            if u_joined:
+                                schedule_memory_extraction(u_joined, m_joined, source="auto_voice")
+                            turn_user_parts.clear()
+                            turn_model_parts.clear()
                             await websocket.send_json({"type": "turn_complete"})
             except Exception as exc:
                 if not stop_flag.is_set():

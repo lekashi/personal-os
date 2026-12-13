@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterator
 from datetime import datetime, timezone
+import mimetypes
+from pathlib import Path
 from typing import Any
 
 from google import genai
@@ -11,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from ..config import APP_TZ, DEFAULT_GEMINI_MODEL, estimate_cost_eur, normalize_gemini_model
 from ..models import ApiUsage
-from ..schemas import ApiUsageStatsOut, ChatHistoryTurn, StorageMode
+from ..schemas import ApiUsageStatsOut, ChatAttachmentIn, ChatHistoryTurn, StorageMode
+from .memory_service import get_memory_context
 from .settings_service import get_raw_settings_map, resolve_gemini_api_key
 
 
@@ -79,7 +83,41 @@ def _extract_usage_tokens(usage_metadata: Any, prompt_fallback_chars: int, reply
     return in_tok, out_tok
 
 
-def _build_contents(history: list[ChatHistoryTurn], user_message: str) -> tuple[list[types.Content], int]:
+TEXT_ATTACHMENT_EXTENSIONS = {
+    ".txt", ".md", ".csv", ".json", ".py", ".ts", ".tsx", ".js", ".jsx",
+    ".html", ".css", ".yml", ".yaml", ".sh", ".sql", ".xml", ".env", ".toml", ".ini", ".log",
+}
+
+
+def _attachment_to_part(att: ChatAttachmentIn) -> types.Part | None:
+    try:
+        b64_payload = att.data_base64
+        if "," in b64_payload and b64_payload.startswith("data:"):
+            b64_payload = b64_payload.split(",", 1)[1]
+        raw_bytes = base64.b64decode(b64_payload)
+    except Exception:
+        return None
+
+    ext = Path(att.filename).suffix.lower()
+    mime = (att.mime_type or "").strip().lower()
+    if not mime or mime == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(att.filename)
+        mime = (guessed or "application/octet-stream").lower()
+
+    if ext in TEXT_ATTACHMENT_EXTENSIONS or mime.startswith("text/"):
+        text_content = raw_bytes.decode("utf-8", errors="replace")[:120_000]
+        return types.Part.from_text(
+            text=f"[Angehängte Datei: {att.filename}]\n```\n{text_content}\n```"
+        )
+
+    return types.Part.from_bytes(data=raw_bytes, mime_type=mime)
+
+
+def _build_contents(
+    history: list[ChatHistoryTurn],
+    user_message: str,
+    attachments: list[ChatAttachmentIn] | None = None,
+) -> tuple[list[types.Content], int]:
     contents: list[types.Content] = []
     total_chars = 0
     for turn in history:
@@ -90,12 +128,31 @@ def _build_contents(history: list[ChatHistoryTurn], user_message: str) -> tuple[
         contents.append(types.Content(role=role, parts=[types.Part.from_text(text=text)]))
         total_chars += len(text)
 
-    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
-    total_chars += len(user_message)
+    user_parts: list[types.Part] = []
+    for att in attachments or []:
+        part = _attachment_to_part(att)
+        if part is not None:
+            user_parts.append(part)
+            total_chars += max(200, len(att.data_base64) // 8)
+
+    prompt_text = user_message.strip() or (
+        "Bitte analysiere die angehängte(n) Datei(en) und fasse das Wichtigste zusammen."
+        if user_parts
+        else ""
+    )
+    if prompt_text:
+        user_parts.append(types.Part.from_text(text=prompt_text))
+        total_chars += len(prompt_text)
+
+    contents.append(types.Content(role="user", parts=user_parts))
     return contents, total_chars
 
 
-def get_client_and_system_prompt(db: Session, custom_system_prompt: str | None = None) -> tuple[genai.Client, str]:
+def get_client_and_system_prompt(
+    db: Session,
+    custom_system_prompt: str | None = None,
+    include_memory: bool = True,
+) -> tuple[genai.Client, str]:
     api_key, _ = resolve_gemini_api_key(db)
     if not api_key:
         raise GeminiServiceError(
@@ -107,6 +164,10 @@ def get_client_and_system_prompt(db: Session, custom_system_prompt: str | None =
     raw_settings = get_raw_settings_map(db)
     ai_name = raw_settings.get("ai_name") or "Atlas"
     sys_instruction = (custom_system_prompt or "").strip() or build_default_system_instruction(ai_name)
+    if include_memory:
+        mem_block = get_memory_context(db)
+        if mem_block:
+            sys_instruction = f"{sys_instruction}\n\n{mem_block}"
     client = genai.Client(api_key=api_key)
     return client, sys_instruction
 
@@ -140,10 +201,11 @@ def generate_chat_completion(
     user_message: str,
     storage_mode: StorageMode,
     custom_system_prompt: str | None = None,
+    attachments: list[ChatAttachmentIn] | None = None,
 ) -> tuple[str, int, int, float]:
     model = normalize_gemini_model(model)
     client, sys_instruction = get_client_and_system_prompt(db, custom_system_prompt)
-    contents, prompt_chars = _build_contents(history, user_message)
+    contents, prompt_chars = _build_contents(history, user_message, attachments=attachments)
     config = types.GenerateContentConfig(
         system_instruction=sys_instruction,
         temperature=0.7,
@@ -174,10 +236,11 @@ def stream_chat_completion(
     model: str,
     history: list[ChatHistoryTurn],
     user_message: str,
+    attachments: list[ChatAttachmentIn] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Generator für Echtzeit-Streaming über google-genai."""
     model = normalize_gemini_model(model)
-    contents, prompt_chars = _build_contents(history, user_message)
+    contents, prompt_chars = _build_contents(history, user_message, attachments=attachments)
     config = types.GenerateContentConfig(
         system_instruction=sys_instruction,
         temperature=0.7,

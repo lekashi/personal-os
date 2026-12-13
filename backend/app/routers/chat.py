@@ -29,6 +29,7 @@ from ..services.gemini_service import (
     log_api_usage,
     stream_chat_completion,
 )
+from ..services.memory_service import schedule_memory_extraction
 from ..services.settings_service import touch_auto_sync
 
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
@@ -134,9 +135,15 @@ def send_chat_message(
     db: Session = Depends(get_db),
 ) -> ChatCompletionResponse:
     user_text = payload.message.strip()
-    if not user_text:
-        raise HTTPException(status_code=422, detail="Nachricht darf nicht leer sein.")
+    if not user_text and not payload.attachments:
+        raise HTTPException(status_code=422, detail="Nachricht oder Anhang erforderlich.")
     payload.model = normalize_gemini_model(payload.model)
+    attachment_prefix = (
+        " ".join(f"📎 {a.filename}" for a in payload.attachments) + ("\n\n" if user_text else "")
+        if payload.attachments
+        else ""
+    )
+    stored_user_text = f"{attachment_prefix}{user_text}".strip()
 
     chat: Chat | None = None
     history_turns: list[ChatHistoryTurn] = payload.history
@@ -146,7 +153,7 @@ def send_chat_message(
             chat = db.query(Chat).filter(Chat.id == payload.chat_id).first()
         if chat is None:
             chat = Chat(
-                title=_derive_chat_title(user_text),
+                title=_derive_chat_title(stored_user_text),
                 model=payload.model,
                 system_prompt=payload.system_prompt,
             )
@@ -167,6 +174,7 @@ def send_chat_message(
             user_message=user_text,
             storage_mode=payload.storage_mode,
             custom_system_prompt=(chat.system_prompt if chat else payload.system_prompt),
+            attachments=payload.attachments,
         )
     except GeminiServiceError as exc:
         raise HTTPException(
@@ -180,14 +188,14 @@ def send_chat_message(
 
     if payload.storage_mode == "cloud" and chat is not None:
         if chat.title == "Neuer Chat" and len(chat.messages) == 0:
-            chat.title = _derive_chat_title(user_text)
+            chat.title = _derive_chat_title(stored_user_text)
         chat.model = payload.model
         chat.updated_at = datetime.now(timezone.utc)
 
         user_msg = Message(
             chat_id=chat.id,
             role="user",
-            content=user_text,
+            content=stored_user_text,
             model=payload.model,
             input_tokens=in_tok,
             output_tokens=0,
@@ -211,6 +219,10 @@ def send_chat_message(
         assistant_msg_id = assistant_msg.id
         chat_title = chat.title
 
+    # Automatisches Langzeitgedächtnis im Hintergrund (außer Inkognito-Modus)
+    if payload.storage_mode != "incognito" and user_text:
+        schedule_memory_extraction(user_text, reply, source="auto_chat")
+
     return ChatCompletionResponse(
         reply=reply,
         model=payload.model,
@@ -231,11 +243,17 @@ def stream_chat_message(
     payload: ChatCompletionRequest,
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
-    """SSE-Endpunkt für Echtzeit-Antworten inkl. strikter Speicher-Modus-Trennung."""
+    """SSE-Endpunkt für Echtzeit-Antworten inkl. multimodaler Anhänge & Auto-Memory."""
     user_text = payload.message.strip()
-    if not user_text:
-        raise HTTPException(status_code=422, detail="Nachricht darf nicht leer sein.")
+    if not user_text and not payload.attachments:
+        raise HTTPException(status_code=422, detail="Nachricht oder Anhang erforderlich.")
     payload.model = normalize_gemini_model(payload.model)
+    attachment_prefix = (
+        " ".join(f"📎 {a.filename}" for a in payload.attachments) + ("\n\n" if user_text else "")
+        if payload.attachments
+        else ""
+    )
+    stored_user_text = f"{attachment_prefix}{user_text}".strip()
 
     chat_id_for_cloud: str | None = None
     chat_title_for_cloud: str | None = None
@@ -248,7 +266,7 @@ def stream_chat_message(
             chat = db.query(Chat).filter(Chat.id == payload.chat_id).first()
         if chat is None:
             chat = Chat(
-                title=_derive_chat_title(user_text),
+                title=_derive_chat_title(stored_user_text),
                 model=payload.model,
                 system_prompt=payload.system_prompt,
             )
@@ -256,7 +274,7 @@ def stream_chat_message(
             db.commit()
             db.refresh(chat)
         elif chat.title == "Neuer Chat" and len(chat.messages) == 0:
-            chat.title = _derive_chat_title(user_text)
+            chat.title = _derive_chat_title(stored_user_text)
             db.commit()
 
         chat_id_for_cloud = chat.id
@@ -291,6 +309,7 @@ def stream_chat_message(
             model=payload.model,
             history=history_turns,
             user_message=user_text,
+            attachments=payload.attachments,
         ):
             if item["type"] == "delta":
                 yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
@@ -326,7 +345,7 @@ def stream_chat_message(
                             u_msg = Message(
                                 chat_id=cloud_chat.id,
                                 role="user",
-                                content=user_text,
+                                content=stored_user_text,
                                 model=payload.model,
                                 input_tokens=in_tok,
                                 output_tokens=0,
@@ -347,6 +366,9 @@ def stream_chat_message(
                             touch_auto_sync(stream_db)
                             user_msg_id = u_msg.id
                             assistant_msg_id = a_msg.id
+
+                if payload.storage_mode != "incognito" and user_text:
+                    schedule_memory_extraction(user_text, full_text, source="auto_chat")
 
                 done_payload = {
                     "type": "done",

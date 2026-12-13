@@ -1,429 +1,431 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  CheckCircle2,
   Loader2,
   Mic,
-  MicOff,
-  PhoneOff,
   Send,
+  Square,
   Volume2,
 } from "lucide-react";
 import { useApp } from "../../context/AppContext";
-import { api } from "../../services/api";
+import { ApiError, api } from "../../services/api";
+import {
+  type BrowserSpeechRecognitionInstance,
+  getCachedMicDeviceId,
+  getCachedVoiceAutoListen,
+  getSpeechRecognitionCtor,
+  selectBestGermanVoice,
+  setCachedVoiceAutoListen,
+} from "../../services/microphone";
 
-interface TranscriptEntry {
+type VoiceStatus = "ready" | "listening" | "thinking" | "speaking";
+
+interface VoiceTurnLog {
   id: string;
-  role: "user" | "model" | "tool";
+  role: "user" | "model";
   text: string;
 }
 
-function downsampleTo16kHz(input: Float32Array, inputRate: number): Int16Array {
-  if (inputRate === 16000) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const s = Math.max(-1, Math.min(1, input[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return out;
-  }
-
-  const ratio = inputRate / 16000;
-  const newLength = Math.round(input.length / ratio);
-  const result = new Int16Array(newLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-
-  while (offsetResult < result.length) {
-    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
-    let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer && i < input.length; i++) {
-      accum += input[i];
-      count++;
-    }
-    const sample = count > 0 ? accum / count : 0;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    result[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    offsetResult++;
-    offsetBuffer = nextOffsetBuffer;
-  }
-  return result;
-}
-
-function int16ToBase64(pcm16: Int16Array): string {
-  const bytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function base64ToFloat32(b64: string): Float32Array {
-  const binary = atob(b64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const int16 = new Int16Array(bytes.buffer);
-  const float32 = new Float32Array(int16.length);
-  for (let i = 0; i < int16.length; i++) {
-    float32[i] = int16[i] / 32768.0;
-  }
-  return float32;
-}
+const STATUS_META: Record<
+  VoiceStatus,
+  { label: string; badgeClass: string; orbClass: string }
+> = {
+  ready: {
+    label: "Bereit",
+    badgeClass: "bg-slate-200/80 text-slate-700 dark:bg-zinc-800 dark:text-zinc-300",
+    orbClass: "bg-indigo-500/15 text-indigo-500",
+  },
+  listening: {
+    label: "Hört zu...",
+    badgeClass: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
+    orbClass: "animate-pulse bg-emerald-600 text-white shadow-lg shadow-emerald-500/35",
+  },
+  thinking: {
+    label: "Denkt nach...",
+    badgeClass: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300",
+    orbClass: "bg-indigo-600 text-white shadow-lg shadow-indigo-500/30",
+  },
+  speaking: {
+    label: "Spricht...",
+    badgeClass: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+    orbClass: "animate-pulse bg-amber-500 text-white shadow-lg shadow-amber-500/35",
+  },
+};
 
 export const VoiceAgentPanel: React.FC<{
   compact?: boolean;
   onToolAction?: () => void;
 }> = ({ compact = false, onToolAction }) => {
   const { settings, refreshStatus } = useApp();
-
   const assistantName = settings?.ai_name || "Atlas";
-  const selectedVoice = settings?.ai_voice || "Puck";
 
-  const [state, setState] = useState<"idle" | "connecting" | "live" | "error">("idle");
-  const [activeModel, setActiveModel] = useState<string>("");
-  const [micMuted, setMicMuted] = useState<boolean>(false);
-  const [audioLevel, setAudioLevel] = useState<number>(0);
-  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string>("");
-  const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
+  const [status, setStatus] = useState<VoiceStatus>("ready");
+  const [autoListen, setAutoListen] = useState<boolean>(() =>
+    settings?.voice_auto_listen !== undefined
+      ? settings.voice_auto_listen
+      : getCachedVoiceAutoListen()
+  );
+  const [interimText, setInterimText] = useState<string>("");
+  const [turns, setTurns] = useState<VoiceTurnLog[]>([]);
   const [quickText, setQuickText] = useState<string>("");
+  const [errorMsg, setErrorMsg] = useState<string>("");
+  const [activeVoiceLabel, setActiveVoiceLabel] = useState<string>("Deutsch (de-DE)");
 
-  const wsRef = useRef<WebSocket | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognitionInstance | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
-  const inputCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const playbackCtxRef = useRef<AudioContext | null>(null);
-  const nextPlayTimeRef = useRef<number>(0);
-  const activeSourcesRef = useRef<AudioBufferSourceNode[]>([]);
-  const mutedRef = useRef<boolean>(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const loopActiveRef = useRef<boolean>(false);
+  const autoListenRef = useRef<boolean>(autoListen);
+  const turnsRef = useRef<VoiceTurnLog[]>(turns);
 
   useEffect(() => {
-    mutedRef.current = micMuted;
-  }, [micMuted]);
+    autoListenRef.current = autoListen;
+  }, [autoListen]);
 
-  const flushPlaybackQueue = useCallback(() => {
-    for (const src of activeSourcesRef.current) {
-      try {
-        src.stop();
-      } catch {
-        // ignore
-      }
+  useEffect(() => {
+    turnsRef.current = turns;
+  }, [turns]);
+
+  useEffect(() => {
+    if (settings?.voice_auto_listen !== undefined) {
+      setAutoListen(settings.voice_auto_listen);
     }
-    activeSourcesRef.current = [];
-    if (playbackCtxRef.current) {
-      nextPlayTimeRef.current = playbackCtxRef.current.currentTime;
-    }
-    setIsSpeaking(false);
+  }, [settings?.voice_auto_listen]);
+
+  // Verfügbare deutsche Stimmen (de-DE) ermitteln
+  useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const updateVoice = () => {
+      const best = selectBestGermanVoice();
+      if (best) setActiveVoiceLabel(`${best.name} (${best.lang})`);
+    };
+    updateVoice();
+    window.speechSynthesis.onvoiceschanged = updateVoice;
+    return () => {
+      window.speechSynthesis.onvoiceschanged = null;
+    };
   }, []);
 
-  const stopSession = useCallback(() => {
-    flushPlaybackQueue();
-    if (wsRef.current) {
-      try {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "stop" }));
-        }
-        wsRef.current.close();
-      } catch {
-        // ignore
-      }
-      wsRef.current = null;
+  const releaseMic = useCallback(() => {
+    try {
+      recognitionRef.current?.abort();
+    } catch {
+      // ignore
     }
-    if (processorRef.current) {
-      try {
-        processorRef.current.disconnect();
-      } catch {
-        // ignore
-      }
-      processorRef.current = null;
+    recognitionRef.current = null;
+    micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    micStreamRef.current = null;
+    setInterimText("");
+  }, []);
+
+  const stopAll = useCallback(() => {
+    loopActiveRef.current = false;
+    releaseMic();
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
     }
-    if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
-      micStreamRef.current = null;
-    }
-    if (inputCtxRef.current) {
-      void inputCtxRef.current.close().catch(() => undefined);
-      inputCtxRef.current = null;
-    }
-    if (playbackCtxRef.current) {
-      void playbackCtxRef.current.close().catch(() => undefined);
-      playbackCtxRef.current = null;
-    }
-    setAudioLevel(0);
-    setIsSpeaking(false);
-    setState((prev) => (prev === "error" ? "error" : "idle"));
-    void refreshStatus();
-  }, [flushPlaybackQueue, refreshStatus]);
+    setStatus("ready");
+  }, [releaseMic]);
 
   useEffect(() => {
     return () => {
-      stopSession();
+      stopAll();
     };
-  }, [stopSession]);
+  }, [stopAll]);
 
-  const enqueuePcm24kAudio = useCallback((b64Data: string, sampleRate = 24000) => {
-    const ctx = playbackCtxRef.current;
-    if (!ctx) return;
-    if (ctx.state === "suspended") {
-      void ctx.resume();
-    }
-
-    const floatSamples = base64ToFloat32(b64Data);
-    if (floatSamples.length === 0) return;
-
-    const buffer = ctx.createBuffer(1, floatSamples.length, sampleRate);
-    buffer.getChannelData(0).set(floatSamples);
-
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-
-    const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.02, nextPlayTimeRef.current);
-    source.start(startAt);
-    nextPlayTimeRef.current = startAt + buffer.duration;
-    activeSourcesRef.current.push(source);
-    setIsSpeaking(true);
-
-    source.onended = () => {
-      activeSourcesRef.current = activeSourcesRef.current.filter((s) => s !== source);
-      if (activeSourcesRef.current.length === 0) {
-        setIsSpeaking(false);
+  const speakGermanReply = useCallback(
+    (text: string, onFinished: () => void) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        onFinished();
+        return;
       }
-    };
-  }, []);
 
-  const appendTranscript = (role: "user" | "model" | "tool", text: string) => {
-    const clean = text.trim();
-    if (!clean) return;
-    setTranscripts((prev) => {
-      if (prev.length > 0 && role !== "tool" && prev[prev.length - 1].role === role) {
-        const updated = [...prev];
-        updated[updated.length - 1] = {
-          ...updated[updated.length - 1],
-          text: `${updated[updated.length - 1].text} ${clean}`.replace(/\s+/g, " "),
-        };
-        return updated.slice(-16);
+      window.speechSynthesis.cancel();
+      // Bereinigt ggf. verbliebene Markdown-Zeichen für sauberes Vorlesen
+      const cleanSpeech = text
+        .replace(/```[\s\S]*?```/g, " Code-Ausschnitt. ")
+        .replace(/[*#_`~]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      if (!cleanSpeech) {
+        onFinished();
+        return;
       }
-      return [
-        ...prev.slice(-15),
-        { id: `${Date.now()}_${Math.random()}`, role, text: clean },
-      ];
-    });
-  };
 
-  const startLiveVoiceSession = async () => {
-    setErrorMsg("");
-    setTranscripts([]);
-    setState("connecting");
+      const utter = new SpeechSynthesisUtterance(cleanSpeech);
+      utter.lang = "de-DE";
+      utter.rate = 1.02;
+      utter.pitch = 1.0;
 
-    try {
-      const micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      });
-      micStreamRef.current = micStream;
+      const bestDe = selectBestGermanVoice();
+      if (bestDe) {
+        utter.voice = bestDe;
+        utter.lang = bestDe.lang || "de-DE";
+      }
 
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      setStatus("speaking");
+      utter.onend = () => onFinished();
+      utter.onerror = () => onFinished();
+      window.speechSynthesis.speak(utter);
+    },
+    []
+  );
 
-      const inputCtx = new AudioCtx({ sampleRate: 16000 });
-      const playbackCtx = new AudioCtx({ sampleRate: 24000 });
-      inputCtxRef.current = inputCtx;
-      playbackCtxRef.current = playbackCtx;
-      nextPlayTimeRef.current = playbackCtx.currentTime;
-
-      const wsUrl = api.getVoiceWebSocketUrl(undefined, selectedVoice);
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === "ready") {
-            setActiveModel(msg.model || "Gemini Live");
-            setState("live");
-
-            // Mikrofon-Pipeline nach Ready-Handshake aktivieren
-            const sourceNode = inputCtx.createMediaStreamSource(micStream);
-            const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-            processorRef.current = processor;
-
-            processor.onaudioprocess = (audioEvent) => {
-              if (mutedRef.current || ws.readyState !== WebSocket.OPEN) {
-                setAudioLevel(0);
-                return;
-              }
-              const channelData = audioEvent.inputBuffer.getChannelData(0);
-              let sumSq = 0;
-              for (let i = 0; i < channelData.length; i++) {
-                sumSq += channelData[i] * channelData[i];
-              }
-              const rms = Math.sqrt(sumSq / channelData.length);
-              setAudioLevel(Math.min(1, rms * 5));
-
-              const pcm16 = downsampleTo16kHz(channelData, inputCtx.sampleRate);
-              const b64 = int16ToBase64(pcm16);
-              ws.send(JSON.stringify({ type: "audio", data: b64 }));
-            };
-
-            sourceNode.connect(processor);
-            processor.connect(inputCtx.destination);
-          } else if (msg.type === "audio" && msg.data) {
-            enqueuePcm24kAudio(msg.data, msg.sample_rate || 24000);
-          } else if (msg.type === "interrupted") {
-            flushPlaybackQueue();
-          } else if (msg.type === "transcript" && msg.text) {
-            appendTranscript(msg.role === "user" ? "user" : "model", msg.text);
-          } else if (msg.type === "tool_executed") {
-            appendTranscript("tool", msg.summary || `Aktion ausgeführt: ${msg.tool}`);
-            void refreshStatus();
-            onToolAction?.();
-          } else if (msg.type === "error") {
-            setErrorMsg(msg.message || "Fehler im Sprach-Stream.");
-            setState("error");
-            stopSession();
-          }
-        } catch {
-          // ignore malformed frame
-        }
-      };
-
-      ws.onerror = () => {
-        setErrorMsg("WebSocket-Verbindung zum Voice-Backend fehlgeschlagen.");
-        setState("error");
-        stopSession();
-      };
-
-      ws.onclose = () => {
-        setState((prev) => (prev === "error" ? "error" : "idle"));
-      };
-    } catch (err) {
+  const startListeningOnce = useCallback(async () => {
+    const SpeechCtor = getSpeechRecognitionCtor();
+    if (!SpeechCtor) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : "Mikrofon konnte nicht gestartet werden (HTTPS oder localhost erforderlich)."
+        "Spracherkennung wird in diesem Browser nicht unterstützt. Bitte nutze Chrome, Edge oder Samsung Internet."
       );
-      setState("error");
-      stopSession();
-    }
-  };
-
-  const handleSendTextInLiveSession = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!quickText.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setStatus("ready");
+      loopActiveRef.current = false;
       return;
     }
-    const txt = quickText.trim();
-    wsRef.current.send(JSON.stringify({ type: "text", text: txt }));
-    appendTranscript("user", txt);
-    setQuickText("");
+
+    setErrorMsg("");
+    setInterimText("");
+
+    const preferredDeviceId =
+      settings?.preferred_mic_device_id || getCachedMicDeviceId();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: preferredDeviceId ? { deviceId: { ideal: preferredDeviceId } } : true,
+      });
+      micStreamRef.current = stream;
+    } catch {
+      setErrorMsg(
+        "Mikrofon-Berechtigung fehlt oder blockiert. Prüfe ‚Einstellungen → Mikrofon & Sprache‘."
+      );
+      setStatus("ready");
+      loopActiveRef.current = false;
+      return;
+    }
+
+    const rec = new SpeechCtor();
+    rec.lang = "de-DE";
+    rec.continuous = false;
+    rec.interimResults = true;
+
+    let capturedFinal = "";
+
+    rec.onresult = (ev) => {
+      let fin = "";
+      let inter = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const txt = res[0]?.transcript || "";
+        if (res.isFinal) fin += txt;
+        else inter += txt;
+      }
+      if (fin.trim()) capturedFinal += ` ${fin.trim()}`;
+      setInterimText((capturedFinal + " " + inter).trim());
+    };
+
+    rec.onerror = (ev) => {
+      if (ev.error === "no-speech" && loopActiveRef.current) {
+        return;
+      }
+      if (ev.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+        setErrorMsg(`Spracherkennung Fehler: ${ev.error}`);
+        loopActiveRef.current = false;
+        setStatus("ready");
+      }
+    };
+
+    rec.onend = () => {
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+      recognitionRef.current = null;
+
+      const spoken = capturedFinal.trim();
+      setInterimText("");
+
+      if (!loopActiveRef.current) {
+        setStatus("ready");
+        return;
+      }
+
+      if (!spoken) {
+        // Keine Sprache erkannt -> falls Auto-Zuhören aktiv, ruhig weiterhören, sonst Bereit
+        if (autoListenRef.current && loopActiveRef.current) {
+          window.setTimeout(() => {
+            if (loopActiveRef.current) void startListeningOnce();
+          }, 300);
+        } else {
+          loopActiveRef.current = false;
+          setStatus("ready");
+        }
+        return;
+      }
+
+      void processVoiceTurn(spoken);
+    };
+
+    try {
+      recognitionRef.current = rec;
+      setStatus("listening");
+      rec.start();
+    } catch {
+      releaseMic();
+      setStatus("ready");
+      loopActiveRef.current = false;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [releaseMic, settings?.preferred_mic_device_id]);
+
+  const processVoiceTurn = useCallback(
+    async (userText: string) => {
+      const clean = userText.trim();
+      if (!clean) return;
+
+      const userEntry: VoiceTurnLog = {
+        id: `vu_${Date.now()}`,
+        role: "user",
+        text: clean,
+      };
+      const priorHistory = turnsRef.current.slice(-10).map((t) => ({
+        role: t.role,
+        content: t.text,
+      }));
+      setTurns((prev) => [...prev.slice(-14), userEntry]);
+      setStatus("thinking");
+      setErrorMsg("");
+
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+
+      try {
+        const res = await api.sendVoiceTurn(
+          { message: clean, history: priorHistory },
+          ctrl.signal
+        );
+        const modelEntry: VoiceTurnLog = {
+          id: `vm_${Date.now()}`,
+          role: "model",
+          text: res.reply,
+        };
+        setTurns((prev) => [...prev.slice(-14), modelEntry]);
+        void refreshStatus();
+        onToolAction?.();
+
+        speakGermanReply(res.reply, () => {
+          if (loopActiveRef.current && autoListenRef.current) {
+            void startListeningOnce();
+          } else {
+            loopActiveRef.current = false;
+            setStatus("ready");
+          }
+        });
+      } catch (err) {
+        if ((err as Error)?.name === "AbortError") {
+          setStatus("ready");
+          return;
+        }
+        setErrorMsg(
+          err instanceof ApiError
+            ? err.message
+            : "Fehler bei der Sprachantwort."
+        );
+        loopActiveRef.current = false;
+        setStatus("ready");
+      } finally {
+        abortRef.current = null;
+      }
+    },
+    [onToolAction, refreshStatus, speakGermanReply, startListeningOnce]
+  );
+
+  const handleStartConversation = () => {
+    loopActiveRef.current = true;
+    void startListeningOnce();
   };
+
+  const handleManualTextTurn = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickText.trim() || status === "thinking") return;
+    const txt = quickText.trim();
+    setQuickText("");
+    releaseMic();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    loopActiveRef.current = autoListenRef.current;
+    void processVoiceTurn(txt);
+  };
+
+  const meta = STATUS_META[status];
+  const isBusy = status !== "ready";
 
   return (
     <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div
-            className={`relative flex h-12 w-12 items-center justify-center rounded-2xl transition ${
-              state === "live"
-                ? isSpeaking
-                  ? "bg-indigo-600 text-white shadow-lg shadow-indigo-500/40"
-                  : "bg-emerald-600 text-white shadow-lg shadow-emerald-500/30"
-                : "bg-indigo-500/15 text-indigo-500"
-            }`}
-            style={
-              state === "live"
-                ? {
-                    transform: `scale(${1 + audioLevel * 0.18})`,
-                  }
-                : undefined
-            }
+            className={`flex h-12 w-12 items-center justify-center rounded-2xl transition ${meta.orbClass}`}
           >
-            {state === "connecting" ? (
+            {status === "thinking" ? (
               <Loader2 className="h-6 w-6 animate-spin" />
-            ) : isSpeaking ? (
-              <Volume2 className="h-6 w-6 animate-pulse" />
+            ) : status === "speaking" ? (
+              <Volume2 className="h-6 w-6" />
             ) : (
               <Mic className="h-6 w-6" />
             )}
           </div>
 
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-bold text-slate-900 dark:text-zinc-100">
-                {assistantName} Live Voice-Agent
+                {assistantName} Voice (Hochdeutsch)
               </h2>
-              <span className="rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
-                Stimme: {selectedVoice}
+              <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${meta.badgeClass}`}>
+                {meta.label}
               </span>
-              {state === "live" && (
-                <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                  LIVE · {activeModel}
-                </span>
-              )}
+              <span className="hidden rounded-full bg-indigo-500/10 px-2.5 py-0.5 text-[11px] font-medium text-indigo-600 sm:inline-block dark:text-indigo-400">
+                {activeVoiceLabel}
+              </span>
             </div>
-            <p className="text-xs text-slate-500 dark:text-zinc-400">
-              {state === "live"
-                ? isSpeaking
-                  ? `${assistantName} spricht… (Du kannst jederzeit dazwischensprechen)`
-                  : micMuted
-                  ? "Mikrofon stummgeschaltet"
-                  : "Hört zu… Frag nach Terminen, Klausuren oder lege per Sprache Erinnerungen an."
-                : "Echtzeit-Sprachdialog über die Gemini Live API mit Zugriff auf Kalender, Routinen & Studium."}
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+              {status === "listening" && interimText
+                ? `Erkannt: „${interimText}“`
+                : "Flüssiger de-DE Sprachchat mit vollem Gedächtnis-, Kalender- & Studium-Kontext."}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {state === "live" ? (
-            <>
-              <button
-                type="button"
-                onClick={() => setMicMuted(!micMuted)}
-                className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-                  micMuted
-                    ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-                }`}
-              >
-                {micMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                <span>{micMuted ? "Stumm" : "Mikro an"}</span>
-              </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+            <input
+              type="checkbox"
+              checked={autoListen}
+              onChange={(e) => {
+                setAutoListen(e.target.checked);
+                setCachedVoiceAutoListen(e.target.checked);
+              }}
+              className="h-3.5 w-3.5 rounded accent-indigo-600"
+            />
+            <span>Auto-Zuhören</span>
+          </label>
 
-              <button
-                type="button"
-                onClick={stopSession}
-                className="flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500"
-              >
-                <PhoneOff className="h-4 w-4" />
-                <span>Gespräch beenden</span>
-              </button>
-            </>
+          {isBusy ? (
+            <button
+              type="button"
+              onClick={stopAll}
+              className="flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500"
+            >
+              <Square className="h-3.5 w-3.5" />
+              <span>Stoppen / Unterbrechen</span>
+            </button>
           ) : (
             <button
               type="button"
-              disabled={state === "connecting"}
-              onClick={() => void startLiveVoiceSession()}
-              className="flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-500 disabled:opacity-50 sm:text-sm"
+              onClick={handleStartConversation}
+              className="flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-indigo-500/25 transition hover:bg-indigo-500 sm:text-sm"
             >
-              {state === "connecting" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Mic className="h-4 w-4" />
-              )}
-              <span>{assistantName} Sprach-Modus starten</span>
+              <Mic className="h-4 w-4" />
+              <span>Gespräch starten</span>
             </button>
           )}
         </div>
@@ -436,56 +438,44 @@ export const VoiceAgentPanel: React.FC<{
         </div>
       )}
 
-      {/* Live-Transkript & ausgeführte Sprach-Aktionen */}
-      {(state === "live" || (!compact && transcripts.length > 0)) && (
+      {/* Gesprächsverlauf & optionale Text-Eingabe für leise Umgebungen */}
+      {(!compact || turns.length > 0 || isBusy) && (
         <div className="mt-4 space-y-3 border-t border-slate-100 pt-3 dark:border-zinc-800">
-          {transcripts.length > 0 && (
+          {turns.length > 0 && (
             <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-xl bg-slate-50 p-3 text-xs dark:bg-zinc-950/60">
-              {transcripts.map((t) =>
-                t.role === "tool" ? (
-                  <div
-                    key={t.id}
-                    className="flex items-center gap-1.5 rounded-lg bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-700 dark:text-emerald-300"
+              {turns.map((t) => (
+                <div key={t.id} className="leading-relaxed">
+                  <strong
+                    className={
+                      t.role === "user"
+                        ? "text-slate-800 dark:text-zinc-200"
+                        : "text-indigo-600 dark:text-indigo-400"
+                    }
                   >
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                    <span>{t.text}</span>
-                  </div>
-                ) : (
-                  <div key={t.id} className="leading-relaxed">
-                    <strong
-                      className={
-                        t.role === "user"
-                          ? "text-slate-700 dark:text-zinc-300"
-                          : "text-indigo-600 dark:text-indigo-400"
-                      }
-                    >
-                      {t.role === "user" ? "Du: " : `${assistantName}: `}
-                    </strong>
-                    <span className="text-slate-600 dark:text-zinc-300">{t.text}</span>
-                  </div>
-                )
-              )}
+                    {t.role === "user" ? "Du: " : `${assistantName}: `}
+                  </strong>
+                  <span className="text-slate-600 dark:text-zinc-300">{t.text}</span>
+                </div>
+              ))}
             </div>
           )}
 
-          {state === "live" && (
-            <form onSubmit={handleSendTextInLiveSession} className="flex gap-2">
-              <input
-                type="text"
-                value={quickText}
-                onChange={(e) => setQuickText(e.target.value)}
-                placeholder={`Optional Text an laufende ${assistantName}-Sprachsitzung senden…`}
-                className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800"
-              />
-              <button
-                type="submit"
-                disabled={!quickText.trim()}
-                className="flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
-              >
-                <Send className="h-3.5 w-3.5" />
-              </button>
-            </form>
-          )}
+          <form onSubmit={handleManualTextTurn} className="flex gap-2">
+            <input
+              type="text"
+              value={quickText}
+              onChange={(e) => setQuickText(e.target.value)}
+              placeholder={`Oder tippe eine Frage, die ${assistantName} dir laut vorliest…`}
+              className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-800"
+            />
+            <button
+              type="submit"
+              disabled={!quickText.trim() || status === "thinking"}
+              className="flex items-center gap-1 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-40"
+            >
+              <Send className="h-3.5 w-3.5" />
+            </button>
+          </form>
         </div>
       )}
     </div>
