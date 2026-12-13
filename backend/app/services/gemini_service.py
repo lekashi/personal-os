@@ -347,6 +347,76 @@ def log_api_usage(
     return cost_eur
 
 
+def _extract_model_content(response: Any) -> types.Content | None:
+    """Extrahiert den vollständigen originalen Model-Content inkl. thought_signature."""
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return None
+    content = getattr(candidates[0], "content", None)
+    parts = list(getattr(content, "parts", None) or []) if content is not None else []
+    if not parts:
+        return None
+    return types.Content(role=getattr(content, "role", None) or "model", parts=parts)
+
+
+def run_generate_with_calendar_tools(
+    db: Session,
+    client: genai.Client,
+    model: str,
+    contents: list[types.Content],
+    config: types.GenerateContentConfig,
+    max_tool_rounds: int = 4,
+) -> tuple[Any, bool]:
+    """
+    Führt generate_content mit Kalender-Tool-Calling aus und übernimmt bei jedem
+    functionCall den vollständigen originalen candidates[0].content (inkl. thought_signature).
+    """
+    calendar_updated = False
+    response = client.models.generate_content(
+        model=model,
+        contents=contents,
+        config=config,
+    )
+
+    for _ in range(max_tool_rounds):
+        fn_calls = getattr(response, "function_calls", None) or []
+        if not fn_calls:
+            break
+
+        model_content = _extract_model_content(response)
+        if model_content is not None:
+            contents.append(model_content)
+        else:
+            fallback_parts = [
+                types.Part.from_function_call(
+                    name=getattr(fc, "name", ""),
+                    args=dict(getattr(fc, "args", {}) or {}),
+                )
+                for fc in fn_calls
+            ]
+            contents.append(types.Content(role="model", parts=fallback_parts))
+
+        response_parts: list[types.Part] = []
+        for fc in fn_calls:
+            fn_name = getattr(fc, "name", "")
+            fn_args = dict(getattr(fc, "args", {}) or {})
+            result_dict, modified = execute_calendar_tool(db, fn_name, fn_args)
+            if modified:
+                calendar_updated = True
+            response_parts.append(
+                types.Part.from_function_response(name=fn_name, response=result_dict)
+            )
+
+        contents.append(types.Content(role="user", parts=response_parts))
+        response = client.models.generate_content(
+            model=model,
+            contents=contents,
+            config=config,
+        )
+
+    return response, calendar_updated
+
+
 def generate_chat_completion(
     db: Session,
     model: str,
@@ -364,34 +434,14 @@ def generate_chat_completion(
         temperature=0.7,
         tools=build_calendar_tools(),
     )
-    calendar_updated = False
     try:
-        response = client.models.generate_content(
+        response, calendar_updated = run_generate_with_calendar_tools(
+            db=db,
+            client=client,
             model=model,
             contents=contents,
             config=config,
         )
-        fn_calls = getattr(response, "function_calls", None) or []
-        if fn_calls:
-            model_parts: list[types.Part] = []
-            response_parts: list[types.Part] = []
-            for fc in fn_calls:
-                fn_name = getattr(fc, "name", "")
-                fn_args = dict(getattr(fc, "args", {}) or {})
-                model_parts.append(types.Part.from_function_call(name=fn_name, args=fn_args))
-                result_dict, modified = execute_calendar_tool(db, fn_name, fn_args)
-                if modified:
-                    calendar_updated = True
-                response_parts.append(
-                    types.Part.from_function_response(name=fn_name, response=result_dict)
-                )
-            contents.append(types.Content(role="model", parts=model_parts))
-            contents.append(types.Content(role="user", parts=response_parts))
-            response = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            )
     except Exception as exc:
         raise _translate_sdk_error(exc) from exc
 
@@ -414,7 +464,7 @@ def stream_chat_completion(
     user_message: str,
     attachments: list[ChatAttachmentIn] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Generator für Echtzeit-Streaming über google-genai inkl. echtem Kalender-Function-Calling."""
+    """Generator für Echtzeit-Streaming über google-genai inkl. thought_signature-Erhalt."""
     model = normalize_gemini_model(model)
     contents, prompt_chars = _build_contents(history, user_message, attachments=attachments)
     config = types.GenerateContentConfig(
@@ -424,35 +474,51 @@ def stream_chat_completion(
     )
     collected_parts: list[str] = []
     last_usage: Any = None
-    pending_calls: list[Any] = []
     calendar_updated = False
 
     try:
-        stream = client.models.generate_content_stream(
-            model=model,
-            contents=contents,
-            config=config,
-        )
-        for chunk in stream:
-            if getattr(chunk, "usage_metadata", None) is not None:
-                last_usage = chunk.usage_metadata
-            fcalls = getattr(chunk, "function_calls", None)
-            if fcalls:
-                pending_calls.extend(fcalls)
-            delta = getattr(chunk, "text", None)
-            if delta:
-                collected_parts.append(delta)
-                yield {"type": "delta", "text": delta}
+        for _ in range(4):
+            raw_model_parts: list[types.Part] = []
+            pending_calls: list[Any] = []
 
-        # Falls Gemini Kalender-Tools aufgerufen hat: Echt in SQLite ausführen & Bestätigung streamen
-        if pending_calls:
-            model_parts: list[types.Part] = []
+            stream = client.models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+            for chunk in stream:
+                if getattr(chunk, "usage_metadata", None) is not None:
+                    last_usage = chunk.usage_metadata
+
+                candidates = getattr(chunk, "candidates", None) or []
+                if candidates:
+                    cand_content = getattr(candidates[0], "content", None)
+                    cand_parts = getattr(cand_content, "parts", None) or []
+                    for part in cand_parts:
+                        # Original-Part unverändert sichern (inkl. thought_signature & function_call)
+                        raw_model_parts.append(part)
+                        if getattr(part, "function_call", None) is not None:
+                            pending_calls.append(part.function_call)
+                        elif getattr(part, "text", None) and not getattr(part, "thought", False):
+                            collected_parts.append(part.text)
+                            yield {"type": "delta", "text": part.text}
+                else:
+                    delta = getattr(chunk, "text", None)
+                    if delta:
+                        collected_parts.append(delta)
+                        yield {"type": "delta", "text": delta}
+
+            if not pending_calls:
+                break
+
+            # Vollständige originale Model-Parts (inkl. thought_signature) in History übernehmen
+            contents.append(types.Content(role="model", parts=raw_model_parts))
+
             response_parts: list[types.Part] = []
             with SessionLocal() as tool_db:
                 for fc in pending_calls:
                     fn_name = getattr(fc, "name", "")
                     fn_args = dict(getattr(fc, "args", {}) or {})
-                    model_parts.append(types.Part.from_function_call(name=fn_name, args=fn_args))
                     result_dict, modified = execute_calendar_tool(tool_db, fn_name, fn_args)
                     if modified:
                         calendar_updated = True
@@ -461,21 +527,7 @@ def stream_chat_completion(
                         types.Part.from_function_response(name=fn_name, response=result_dict)
                     )
 
-            contents.append(types.Content(role="model", parts=model_parts))
             contents.append(types.Content(role="user", parts=response_parts))
-
-            followup_stream = client.models.generate_content_stream(
-                model=model,
-                contents=contents,
-                config=config,
-            )
-            for chunk in followup_stream:
-                if getattr(chunk, "usage_metadata", None) is not None:
-                    last_usage = chunk.usage_metadata
-                delta = getattr(chunk, "text", None)
-                if delta:
-                    collected_parts.append(delta)
-                    yield {"type": "delta", "text": delta}
     except Exception as exc:
         err = _translate_sdk_error(exc)
         yield {

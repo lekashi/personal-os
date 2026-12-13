@@ -23,9 +23,9 @@ from ..services.gemini_service import (
     _extract_usage_tokens,
     _translate_sdk_error,
     build_calendar_tools,
-    execute_calendar_tool,
     get_client_and_system_prompt,
     log_api_usage,
+    run_generate_with_calendar_tools,
 )
 from ..services.memory_service import schedule_memory_extraction
 from ..services.settings_service import (
@@ -205,7 +205,6 @@ def post_voice_conversation_turn(
         "der nicht erfolgreich in SQLite gespeichert wurde."
     )
 
-    calendar_updated = False
     try:
         client, _ = get_client_and_system_prompt(db, include_memory=False)
         contents, prompt_chars = _build_contents(payload.history, user_msg)
@@ -214,32 +213,13 @@ def post_voice_conversation_turn(
             temperature=0.55,
             tools=build_calendar_tools(),
         )
-        resp = client.models.generate_content(
+        resp, calendar_updated = run_generate_with_calendar_tools(
+            db=db,
+            client=client,
             model=model,
             contents=contents,
             config=cfg,
         )
-        fn_calls = getattr(resp, "function_calls", None) or []
-        if fn_calls:
-            model_parts: list[types.Part] = []
-            response_parts: list[types.Part] = []
-            for fc in fn_calls:
-                fn_name = getattr(fc, "name", "")
-                fn_args = dict(getattr(fc, "args", {}) or {})
-                model_parts.append(types.Part.from_function_call(name=fn_name, args=fn_args))
-                result_dict, modified = execute_calendar_tool(db, fn_name, fn_args)
-                if modified:
-                    calendar_updated = True
-                response_parts.append(
-                    types.Part.from_function_response(name=fn_name, response=result_dict)
-                )
-            contents.append(types.Content(role="model", parts=model_parts))
-            contents.append(types.Content(role="user", parts=response_parts))
-            resp = client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=cfg,
-            )
     except GeminiServiceError as exc:
         raise HTTPException(
             status_code=exc.status_code,
