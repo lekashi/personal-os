@@ -54,7 +54,7 @@ class SettingsUpdateRequest(BaseModel):
     ai_name: str | None = None
     ai_voice: str | None = None
     sync_mode: Literal["auto", "manual"] | None = None
-    auto_backup_enabled: bool = None = None
+    auto_backup_enabled: bool | None = None
     auto_backup_time: str | None = None
 
     @field_validator("auto_backup_time")
